@@ -6,7 +6,7 @@ import { getCacheEntry, invalidateCache, isCacheValid, setCacheEntry } from '../
 import { GetColor } from '../preferences/colors.js';
 import { GetNoteSortMode, SortNotes, type NoteSortMode } from '../preferences/noteSort.js';
 import { RenderMarkdown } from '../shared/markdown.js';
-import { GetAdminSession, GetNamespaces, GetNotes, RequestJSON } from './api.js';
+import { CanWriteNamespace, EmptyAdminSession, GetAdminSession, GetNamespaces, GetNotes, RequestJSON, type AdminSession } from './api.js';
 import { GetCurrentNamespace, NoteURL, SetCurrentNamespace } from './navigation.js';
 import { AdminPanel } from './AdminPanel.js';
 import { DiagramIndicator } from './DiagramIndicator.js';
@@ -98,7 +98,7 @@ export function DesktopApp(): React.JSX.Element {
   const [tag, setTag] = useState<string | null>(new URLSearchParams(location.search).get('tag'));
   const [sort, setSort] = useState<NoteSortMode>(GetNoteSortMode);
   const [style, setStyle] = useState(localStorage.getItem(cardStyleKey) === 'condensed' ? 'condensed' : 'comfortable');
-  const [admin, setAdmin] = useState(false);
+  const [session, setSession] = useState<AdminSession>(EmptyAdminSession);
   const [open, setOpen] = useState<NoteData | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
@@ -126,7 +126,7 @@ export function DesktopApp(): React.JSX.Element {
 
   useEffect(() => {
     void GetNamespaces().then(setNamespaces).catch(() => setError('Unable to load namespaces.'));
-    void GetAdminSession().then(session => setAdmin(session.admin)).catch(() => setAdmin(false));
+    void GetAdminSession().then(setSession).catch(() => setSession(EmptyAdminSession));
     const onKey = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); document.getElementById('react-search')?.focus(); }
       if (event.key === 'Escape') setOpen(null);
@@ -206,6 +206,7 @@ export function DesktopApp(): React.JSX.Element {
     } catch { setError('Unable to delete note.'); }
   }
 
+  const canWrite = CanWriteNamespace(session, namespace);
   const siteName = document.getElementById('react-desktop-root')?.dataset.siteName || 'Cartographer';
   return <JoyShell><Box className="joy-desktop" data-color-version={colorVersion}>
     <Sheet component="header" className="joy-desktop-header" sx={{ bgcolor: '#0f172a', color: '#f8fafc' }}>
@@ -213,8 +214,8 @@ export function DesktopApp(): React.JSX.Element {
         <Typography component="a" href="/" level="h3" sx={{ color: '#fff', textDecoration: 'none', whiteSpace: 'nowrap', fontFamily: 'display' }}><i className="bi bi-compass" /> {siteName}</Typography>
         <Box component="form" onSubmit={SubmitSearch} sx={{ flex: 1 }}><Input id="react-search" type="search" value={search} onChange={event => setSearch(event.target.value)} placeholder="Search notes and tags…" aria-label="Search notes" startDecorator={<i className="bi bi-search" />} endDecorator={<Typography level="body-xs" sx={{ whiteSpace: 'nowrap' }}>⌘ K</Typography>} sx={{ width: '100%' }} /></Box>
         <Stack direction="row" spacing={1} alignItems="center">
-          {admin && <Tooltip title="Add note"><IconButton component="a" href={`/note?mode=create&namespace=${encodeURIComponent(namespace)}`} variant="outlined" className="joy-header-action" aria-label="Add note"><i className="bi bi-plus-lg" /></IconButton></Tooltip>}
-          <AdminPanel notes={notes} noteCount={visible.length} cardStyle={style} onCardStyleChange={value => { setStyle(value); localStorage.setItem(cardStyleKey, value); }} onSortChange={setSort} onSessionChange={setAdmin} onNamespaceChange={() => {
+          {canWrite && <Tooltip title="Add note"><IconButton component="a" href={`/note?mode=create&namespace=${encodeURIComponent(namespace)}`} variant="outlined" className="joy-header-action" aria-label="Add note"><i className="bi bi-plus-lg" /></IconButton></Tooltip>}
+          <AdminPanel notes={notes} noteCount={visible.length} cardStyle={style} onCardStyleChange={value => { setStyle(value); localStorage.setItem(cardStyleKey, value); }} onSortChange={setSort} onSessionChange={setSession} onNamespaceChange={() => {
             void GetNamespaces().then(values => { setNamespaces(values); if (!values.includes(namespace)) setNamespace('default'); });
             setReloadKey(value => value + 1);
           }} onColorChange={() => setColorVersion(value => value + 1)} />
@@ -238,7 +239,7 @@ export function DesktopApp(): React.JSX.Element {
         </Box>
         {(namespaces.length > 16 || namespaceOverflow) && <Stack direction="row" spacing={0.5} sx={{ minWidth: { md: 230 } }}>
           <Autocomplete freeSolo size="sm" options={namespaces} inputValue={finder} onInputChange={(_, value) => setFinder(value)} onChange={(_, value) => { if (typeof value === 'string' && namespaces.includes(value)) { ChangeNamespace(value); setFinder(''); } }} placeholder="Find namespace" sx={{ flex: 1 }} />
-          {admin && finder && !namespaces.includes(finder) && namespacePattern.test(finder) && <Button component="a" href={`/note?mode=create&namespace=${encodeURIComponent(finder)}`} size="sm">Create</Button>}
+          {session.user && finder && !namespaces.includes(finder) && namespacePattern.test(finder) && <Button component="a" href={`/note?mode=create&namespace=${encodeURIComponent(finder)}`} size="sm">Create</Button>}
         </Stack>}
       </Stack>
       <Stack direction="row" alignItems="flex-start" spacing={0.75} sx={{ px: { xs: 2, md: 3 }, py: 1.25 }}>
@@ -252,11 +253,11 @@ export function DesktopApp(): React.JSX.Element {
     <Box component="main" sx={{ px: { xs: 2, md: 3 }, py: 3 }}>
       {error && <Alert color="danger" sx={{ mb: 2 }}>{error}</Alert>}
       {!loading && visible.length === 0 && <Typography sx={{ py: 4, textAlign: 'center', color: 'text.secondary' }}>No notes found.</Typography>}
-      <Box className="joy-card-grid">{visible.slice(0, visibleLimit).map(note => <NoteCard key={note.id} note={note} namespace={namespace} admin={admin} condensed={style === 'condensed'} onOpen={setOpen} onDelete={value => void DeleteNote(value)} onTag={ToggleTag} />)}</Box>
+      <Box className="joy-card-grid">{visible.slice(0, visibleLimit).map(note => <NoteCard key={note.id} note={note} namespace={namespace} admin={canWrite} condensed={style === 'condensed'} onOpen={setOpen} onDelete={value => void DeleteNote(value)} onTag={ToggleTag} />)}</Box>
       {visible.length > visibleLimit && <Button variant="outlined" color="neutral" sx={{ mt: 3 }} onClick={() => setVisibleLimit(limit => limit + 100)}>Show more notes ({visible.length - visibleLimit} remaining)</Button>}
     </Box>
     <Modal open={Boolean(open)} onClose={() => setOpen(null)}><ModalDialog layout="center" sx={{ width: 'min(900px, 94vw)', maxHeight: '90vh', overflow: 'auto' }}>
-      {open && <><Stack direction="row" spacing={1} alignItems="center"><Typography level="h2" sx={{ flex: 1 }}>{open.title}</Typography>{admin && <Button component="a" href={NoteURL(open.id, namespace, true)} startDecorator={<i className="bi bi-pencil" />}>Edit</Button>}{admin && <Button variant="outlined" color="danger" onClick={() => void DeleteNote(open)}>Delete</Button>}<IconButton variant="plain" aria-label="Close" onClick={() => setOpen(null)}><i className="bi bi-x-lg" /></IconButton></Stack>
+      {open && <><Stack direction="row" spacing={1} alignItems="center"><Typography level="h2" sx={{ flex: 1 }}>{open.title}</Typography>{canWrite && <Button component="a" href={NoteURL(open.id, namespace, true)} startDecorator={<i className="bi bi-pencil" />}>Edit</Button>}{canWrite && <Button variant="outlined" color="danger" onClick={() => void DeleteNote(open)}>Delete</Button>}<IconButton variant="plain" aria-label="Close" onClick={() => setOpen(null)}><i className="bi bi-x-lg" /></IconButton></Stack>
         <Stack direction="row" spacing={0.5} sx={{ flexWrap: 'wrap' }}><Chip size="sm" variant="soft">{NoteType(open)}</Chip>{open.source && <Chip size="sm" variant="outlined">Source: {open.source}</Chip>}{open.author && <Chip size="sm" variant="outlined">Author: {open.author}</Chip>}{NoteDate(open) && <Chip size="sm" variant="outlined">{NoteDate(open)}</Chip>}</Stack>
         {open.url && <Button component="a" href={open.url} target="_blank" rel="noopener noreferrer" variant="outlined" color="neutral" startDecorator={<i className="bi bi-box-arrow-up-right" />} sx={{ alignSelf: 'start' }}>Open link</Button>}
         <Box className="joy-markdown" dangerouslySetInnerHTML={{ __html: RenderMarkdown(open.body || '') }} />

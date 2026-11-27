@@ -12,6 +12,7 @@ import (
 	"github.com/rjbrown57/cartographer/pkg/types/config"
 	"github.com/rjbrown57/cartographer/pkg/types/notifier"
 	"github.com/rjbrown57/cartographer/pkg/types/ui"
+	bolt "go.etcd.io/bbolt"
 
 	proto "github.com/rjbrown57/cartographer/pkg/proto/cartographer/v1"
 	"google.golang.org/grpc"
@@ -37,6 +38,14 @@ type CartographerServer struct {
 	// archiveMu prevents writes from crossing the restore commit/cache switch.
 	archiveMu sync.RWMutex
 	bleve     bleve.Index
+}
+
+// AccessDB exposes the backend's existing database handle to HTTP access storage.
+func (c *CartographerServer) AccessDB() *bolt.DB {
+	if storage, ok := c.Backend.(interface{ AccessDB() *bolt.DB }); ok {
+		return storage.AccessDB()
+	}
+	return nil
 }
 
 func (c *CartographerServer) Serve() {

@@ -18,6 +18,9 @@ type BoltDBBackend struct {
 	path string
 }
 
+// AccessDB shares the existing BoltDB handle with HTTP access storage.
+func (b *BoltDBBackend) AccessDB() *bolt.DB { return b.db }
+
 type BoltDBBackendOptions struct {
 	Path string
 }

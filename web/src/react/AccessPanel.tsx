@@ -1,0 +1,166 @@
+import React, { useEffect, useState } from 'react';
+import { Alert, Box, Button, Checkbox, FormControl, FormLabel, Input, Sheet, Stack, Typography } from '@mui/joy';
+import { CanWriteNamespace, GetAdminSession, RequestJSON, type AccessUser, type AdminSession } from './api.js';
+
+type Grant = { ownerType: 'user'; ownerId: string; namespace: string; regex?: boolean };
+type Key = { id: string; ownerType: string; ownerId: string; name: string; createdAt: string; expiresAt?: string };
+type Audit = { id: string; time: string; actorName: string; operation: string; namespace?: string; target?: string };
+type AccessState = { users?: AccessUser[]; grants: Grant[]; keys: Key[]; namespaces?: Record<string, { name: string; creatorId: string }>; audit?: Audit[] };
+const emptyState: AccessState = { grants: [], keys: [] };
+const namespacePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+// Expiry converts a local date-time field to an optional API timestamp.
+function Expiry(value: string): string | undefined { return value ? new Date(value).toISOString() : undefined; }
+
+// AccessPanel owns all browser controls for HTTP accounts, grants, and API keys.
+export function AccessPanel({ session, onSessionChange, onNamespaceChange }: { session: AdminSession; onSessionChange: (next: AdminSession) => void; onNamespaceChange: () => void }): React.JSX.Element {
+  const [state, setState] = useState<AccessState>(emptyState);
+  const [status, setStatus] = useState('');
+  const [secret, setSecret] = useState('');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [bootstrapToken, setBootstrapToken] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [email, setEmail] = useState('');
+  const [temporaryUntil, setTemporaryUntil] = useState('');
+  const [createAdmin, setCreateAdmin] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [grantOwner, setGrantOwner] = useState('');
+  const [grantNamespace, setGrantNamespace] = useState('');
+  const [grantRegex, setGrantRegex] = useState(false);
+  const [newNamespace, setNewNamespace] = useState('');
+  const [keyName, setKeyName] = useState('');
+  const [keyExpiry, setKeyExpiry] = useState('');
+  const [resetFor, setResetFor] = useState('');
+  const [resetPassword, setResetPassword] = useState('');
+  const [resetUntil, setResetUntil] = useState('');
+  const [editFor, setEditFor] = useState('');
+  const [editName, setEditName] = useState('');
+  const [editEmail, setEditEmail] = useState('');
+
+  // Refresh loads the caller's keys and, for admins, the instance access lists.
+  async function Refresh(): Promise<void> {
+    if (!session.user) { setState(emptyState); return; }
+    try { setState(await RequestJSON<AccessState>('/v1/access/state')); }
+    catch { setStatus('Unable to load access settings.'); }
+  }
+
+  useEffect(() => { void Refresh(); }, [session.user?.id, session.admin]);
+
+  // Submit handles a protected mutation and reloads the access lists.
+  async function Submit(path: string, method: string, payload: unknown, message: string): Promise<boolean> {
+    try {
+      await RequestJSON(path, { method, headers: { 'Content-Type': 'application/json' }, body: payload === undefined ? undefined : JSON.stringify(payload) });
+    } catch { setStatus(`Unable to ${message.toLowerCase()}`); return false; }
+    setStatus(message); setSecret('');
+    try {
+      const next = await GetAdminSession();
+      onSessionChange(next);
+      if (next.user) await Refresh(); else setState(emptyState);
+    } catch { setStatus(`${message} Refresh the page to update access controls.`); }
+    return true;
+  }
+
+  // Login exchanges a local password for a browser session.
+  async function Login(event: React.FormEvent): Promise<void> {
+    event.preventDefault();
+    try {
+      const next = await RequestJSON<AdminSession>('/v1/access/session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) });
+      onSessionChange(next); setUsername(''); setPassword(''); setStatus('Signed in.');
+    } catch { setStatus('Unable to sign in. Check your username and password.'); }
+  }
+
+  // Bootstrap exchanges the configured admin token for the first local admin account.
+  async function Bootstrap(event: React.FormEvent): Promise<void> {
+    event.preventDefault();
+    try {
+      const next = await RequestJSON<AdminSession>('/v1/access/bootstrap', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: bootstrapToken, username, name: displayName, email, password }) });
+      onSessionChange(next); setBootstrapToken(''); setUsername(''); setDisplayName(''); setPassword(''); setStatus('Administrator created.');
+    } catch { setStatus('Unable to create the administrator. Check the token and use a password of at least 12 characters.'); }
+  }
+
+  // Logout ends only this browser session.
+  async function Logout(): Promise<void> {
+    try { const next = await RequestJSON<AdminSession>('/v1/access/session', { method: 'DELETE' }); onSessionChange(next); setState(emptyState); setSecret(''); setStatus('Signed out.'); }
+    catch { setStatus('Unable to sign out.'); }
+  }
+
+  // ChangePassword replaces the caller's password and ends other sessions.
+  async function ChangePassword(event: React.FormEvent): Promise<void> {
+    event.preventDefault();
+    if (await Submit('/v1/access/password', 'POST', { currentPassword, password: newPassword }, 'Password changed.')) { setCurrentPassword(''); setNewPassword(''); }
+  }
+
+  // CreateUser adds a local account with an admin-selected initial password.
+  async function CreateUser(event: React.FormEvent): Promise<void> {
+    event.preventDefault();
+    if (await Submit('/v1/access/users', 'POST', { username, name: displayName, email, password, admin: createAdmin, passwordExpiresAt: Expiry(temporaryUntil) }, 'User created.')) {
+      setUsername(''); setDisplayName(''); setEmail(''); setPassword(''); setTemporaryUntil(''); setCreateAdmin(false);
+    }
+  }
+
+  // EditUser updates a local user's display name and optional email.
+  async function EditUser(event: React.FormEvent, user: AccessUser): Promise<void> {
+    event.preventDefault();
+    if (await Submit(`/v1/access/users/${user.id}`, 'PATCH', { name: editName, email: editEmail, admin: user.admin }, 'User updated.')) setEditFor('');
+  }
+
+  // AddGrant gives one user an exact or regex namespace writer grant.
+  async function AddGrant(event: React.FormEvent): Promise<void> {
+    event.preventDefault();
+    if (await Submit('/v1/access/grants', 'POST', { ownerType: 'user', ownerId: grantOwner, namespace: grantNamespace, regex: grantRegex }, 'Writer grant added.')) setGrantNamespace('');
+  }
+
+  // IssueKey creates a show-once bearer credential for the selected owner.
+  async function IssueKey(event: React.FormEvent): Promise<void> {
+    event.preventDefault();
+    try {
+      const result = await RequestJSON<{ secret: string }>('/v1/access/keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: keyName, expiresAt: Expiry(keyExpiry) }) });
+      setSecret(result.secret); setStatus('API key issued. Copy it now; it cannot be shown again.'); setKeyName(''); setKeyExpiry(''); await Refresh();
+    } catch { setStatus('Unable to issue API key.'); }
+  }
+
+  const users = state.users || [];
+  const ownerName = (id: string) => users.find(user => user.id === id)?.username || 'Deleted user';
+
+  const section = { p: 2, borderRadius: 'md', borderColor: 'divider', '& summary': { cursor: 'pointer', listStyle: 'none', fontWeight: 700, fontSize: '1rem' }, '& summary::-webkit-details-marker': { display: 'none' } } as const;
+
+  return <Stack spacing={2.5} sx={{ pt: 2, maxWidth: 980, mx: 'auto' }}>
+    {status && <Alert color={status.startsWith('Unable') ? 'danger' : 'success'}>{status}</Alert>}
+    {!session.user && session.bootstrap && <Box component="form" onSubmit={event => void Bootstrap(event)}><Stack spacing={1.5}><Typography level="title-lg">Create first administrator</Typography><Typography level="body-sm">Use the configured admin token once to create a local account.</Typography><FormControl><FormLabel>Admin token</FormLabel><Input type="password" value={bootstrapToken} onChange={event => setBootstrapToken(event.target.value)} required /></FormControl><FormControl><FormLabel>Username</FormLabel><Input value={username} onChange={event => setUsername(event.target.value)} required /></FormControl><FormControl><FormLabel>Name</FormLabel><Input value={displayName} onChange={event => setDisplayName(event.target.value)} /></FormControl><FormControl><FormLabel>Password</FormLabel><Input type="password" value={password} onChange={event => setPassword(event.target.value)} required /></FormControl><Button type="submit">Create administrator</Button></Stack></Box>}
+    {!session.user && !session.bootstrap && session.configured && <Box component="form" onSubmit={event => void Login(event)}><Stack spacing={1.5}><Typography level="title-lg">Sign in</Typography><FormControl><FormLabel>Username</FormLabel><Input value={username} onChange={event => setUsername(event.target.value)} required /></FormControl><FormControl><FormLabel>Password</FormLabel><Input type="password" value={password} onChange={event => setPassword(event.target.value)} required /></FormControl><Button type="submit">Sign in</Button></Stack></Box>}
+    {!session.configured && <Typography color="neutral">Access is not configured. Set the admin token to create the first administrator.</Typography>}
+    {session.user && <>
+      <Stack direction="row" alignItems="center" spacing={1}><Box sx={{ flex: 1 }}><Typography level="title-lg">{session.user.name}</Typography><Typography level="body-sm">@{session.user.username}{session.admin ? ' · Instance admin' : ''}</Typography></Box><Button variant="outlined" color="neutral" onClick={() => void Logout()}>Sign out</Button></Stack>
+      <Sheet component="details" variant="outlined" sx={section}><Typography component="summary">Password</Typography><Box component="form" sx={{ mt: 2 }} onSubmit={event => void ChangePassword(event)}><Stack spacing={1}><Typography level="title-md">Change password</Typography><Input type="password" placeholder="Current password" aria-label="Current password" value={currentPassword} onChange={event => setCurrentPassword(event.target.value)} required /><Input type="password" placeholder="New password (12+ characters)" aria-label="New password" value={newPassword} onChange={event => setNewPassword(event.target.value)} required /><Button type="submit" sx={{ alignSelf: 'flex-start' }}>Change password</Button></Stack></Box></Sheet>
+      <Sheet component="details" variant="outlined" sx={section}><Typography component="summary">API keys</Typography><Stack spacing={2} sx={{ mt: 2 }}>
+      {secret && <Alert color="warning"><Stack spacing={1}><Typography level="body-sm">Copy this key now. It will not appear again.</Typography><Box component="code" sx={{ overflowWrap: 'anywhere' }}>{secret}</Box><Button size="sm" onClick={() => void navigator.clipboard.writeText(secret)}>Copy key</Button></Stack></Alert>}
+      <Box component="form" onSubmit={event => void IssueKey(event)}><Stack spacing={1}><FormControl><FormLabel>Key name</FormLabel><Input value={keyName} onChange={event => setKeyName(event.target.value)} required /></FormControl><FormControl><FormLabel>Expires (optional)</FormLabel><Input type="datetime-local" value={keyExpiry} onChange={event => setKeyExpiry(event.target.value)} /></FormControl><Button type="submit" sx={{ alignSelf: 'flex-start' }}>Issue key</Button></Stack></Box>
+      <Stack spacing={0.75}>{state.keys.map(key => <Sheet key={key.id} variant="outlined" sx={{ p: 1, borderRadius: 'sm' }}><Stack direction="row" alignItems="center" spacing={1}><Box sx={{ flex: 1 }}><Typography level="title-sm">{key.name}</Typography><Typography level="body-xs">{key.ownerId === session.user?.id ? 'Personal' : ownerName(key.ownerId)}{key.expiresAt ? ` · Expires ${new Date(key.expiresAt).toLocaleDateString()}` : ''}</Typography></Box><Button size="sm" color="danger" variant="plain" onClick={() => void Submit(`/v1/access/keys/${key.id}`, 'DELETE', undefined, 'Key revoked.')}>Revoke</Button></Stack></Sheet>)}</Stack>
+      </Stack></Sheet>
+      <Sheet component="details" variant="outlined" sx={section}><Typography component="summary">Writer access</Typography><Stack spacing={2} sx={{ mt: 2 }}><Typography level="body-sm">{session.admin ? 'Instance admins can write in every namespace.' : session.writerNamespaces.length || session.writerPatterns.length ? [...session.writerNamespaces, ...session.writerPatterns.map(value => `${value} (regex)`)].join(', ') : 'No namespace grants yet. You can create a new namespace below.'}</Typography>
+      <Typography level="title-lg">Create namespace</Typography><Stack direction="row" spacing={1}><Input aria-label="New namespace" placeholder="Namespace name" value={newNamespace} onChange={event => setNewNamespace(event.target.value)} sx={{ flex: 1 }} /><Button disabled={!namespacePattern.test(newNamespace)} onClick={() => location.assign(`/note?mode=create&namespace=${encodeURIComponent(newNamespace)}`)}>Continue to note</Button></Stack>
+      {Object.entries(state.namespaces || {}).filter(([, value]) => value.creatorId === session.user?.id && CanWriteNamespace(session, value.name)).length > 0 && <Stack spacing={0.75}><Typography level="title-md">My namespaces</Typography>{Object.entries(state.namespaces || {}).filter(([, value]) => value.creatorId === session.user?.id && CanWriteNamespace(session, value.name)).map(([name]) => <Sheet key={name} variant="outlined" sx={{ p: 1, borderRadius: 'sm' }}><Stack direction="row" alignItems="center"><Typography sx={{ flex: 1 }}>{name}</Typography><Button size="sm" color="danger" variant="plain" onClick={() => { if (confirm(`Delete namespace ${name} and all its notes?`)) void Submit(`/v1/admin/namespaces/${encodeURIComponent(name)}`, 'DELETE', undefined, 'Namespace deleted.').then(ok => { if (ok) onNamespaceChange(); }); }}>Delete namespace</Button></Stack></Sheet>)}</Stack>}
+      </Stack></Sheet>
+      {session.admin && <>
+        <Sheet component="details" variant="outlined" sx={section}><Typography component="summary">Users</Typography><Stack spacing={2} sx={{ mt: 2 }}>
+        <Box component="form" onSubmit={event => void CreateUser(event)}><Stack spacing={1}><Typography level="title-md">Create user</Typography><Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}><Input placeholder="Username" aria-label="New username" value={username} onChange={event => setUsername(event.target.value)} required sx={{ flex: 1 }} /><Input placeholder="Name" aria-label="New user name" value={displayName} onChange={event => setDisplayName(event.target.value)} sx={{ flex: 1 }} /></Stack><Input type="email" placeholder="Email (optional)" aria-label="New user email" value={email} onChange={event => setEmail(event.target.value)} /><Input type="password" placeholder="Initial password (12+ characters)" aria-label="Initial password" value={password} onChange={event => setPassword(event.target.value)} required /><FormControl><FormLabel>Password expires (optional)</FormLabel><Input type="datetime-local" value={temporaryUntil} onChange={event => setTemporaryUntil(event.target.value)} /></FormControl><Checkbox label="Instance admin" checked={createAdmin} onChange={event => setCreateAdmin(event.target.checked)} /><Button type="submit" sx={{ alignSelf: 'flex-start' }}>Create user</Button></Stack></Box>
+        <Stack spacing={1.5}>{users.map(user => <Sheet key={user.id} variant="outlined" sx={{ p: 2, borderRadius: 'sm' }}><Stack direction={{ xs: 'column', sm: 'row' }} alignItems={{ sm: 'center' }} spacing={1}><Box sx={{ flex: 1 }}><Typography level="title-sm">{user.name} (@{user.username})</Typography><Typography level="body-xs">{user.admin ? 'Instance admin' : 'User'}{user.passwordExpiresAt ? ` · Password expires ${new Date(user.passwordExpiresAt).toLocaleString()}` : ''}</Typography></Box><Button size="sm" variant="outlined" onClick={() => void Submit(`/v1/access/users/${user.id}`, 'PATCH', { name: user.name, email: user.email || '', admin: !user.admin }, user.admin ? 'Admin role removed.' : 'Admin role added.')}>{user.admin ? 'Demote' : 'Promote'}</Button><Button size="sm" variant="outlined" onClick={() => { setEditFor(user.id); setEditName(user.name); setEditEmail(user.email || ""); }}>Edit</Button><Button size="sm" variant="outlined" onClick={() => setResetFor(user.id)}>Reset password</Button><Button size="sm" variant="outlined" onClick={() => { if (confirm(`Revoke all API keys for ${user.username}?`)) void Submit(`/v1/access/users/${user.id}/keys`, 'DELETE', undefined, 'Keys revoked.'); }}>Revoke keys</Button><Button size="sm" color="danger" variant="plain" onClick={() => { if (confirm(`Delete ${user.username}?`)) void Submit(`/v1/access/users/${user.id}`, 'DELETE', undefined, 'User deleted.'); }}>Delete</Button></Stack>{editFor === user.id && <Box component="form" onSubmit={event => void EditUser(event, user)} sx={{ mt: 1 }}><Stack spacing={1}><Input aria-label={`Name for ${user.username}`} value={editName} onChange={event => setEditName(event.target.value)} /><Input type="email" aria-label={`Email for ${user.username}`} value={editEmail} onChange={event => setEditEmail(event.target.value)} /><Button type="submit" size="sm">Save user</Button></Stack></Box>}{resetFor === user.id && <Box component="form" onSubmit={event => { event.preventDefault(); void Submit(`/v1/access/users/${user.id}/password`, 'POST', { password: resetPassword, passwordExpiresAt: Expiry(resetUntil) }, 'Password reset.').then(ok => { if (ok) { setResetFor(''); setResetPassword(''); setResetUntil(''); } }); }} sx={{ mt: 1 }}><Stack spacing={1}><Input type="password" placeholder="New password (12+ characters)" aria-label={`New password for ${user.username}`} value={resetPassword} onChange={event => setResetPassword(event.target.value)} required /><FormControl><FormLabel>Expires (optional)</FormLabel><Input type="datetime-local" value={resetUntil} onChange={event => setResetUntil(event.target.value)} /></FormControl><Button type="submit" size="sm">Save new password</Button></Stack></Box>}</Sheet>)}</Stack>
+        </Stack></Sheet>
+        <Sheet component="details" variant="outlined" sx={section}><Typography component="summary">Namespace writer grants</Typography><Stack spacing={2} sx={{ mt: 2 }}>
+        <Box component="form" onSubmit={event => void AddGrant(event)}>
+          <Stack spacing={1}>
+            <FormControl><FormLabel>User</FormLabel><select aria-label="Grant user" value={grantOwner} onChange={event => setGrantOwner(event.target.value)} required><option value="">Choose user</option>{users.map(user => <option key={user.id} value={user.id}>{user.username}</option>)}</select></FormControl>
+            <FormControl><FormLabel>{grantRegex ? 'Namespace pattern' : 'Namespace'}</FormLabel><Input aria-label="Grant namespace" placeholder={grantRegex ? 'team-.*' : 'team'} value={grantNamespace} onChange={event => setGrantNamespace(event.target.value)} required /></FormControl>
+            <Checkbox label="Regular expression (matches the whole namespace)" checked={grantRegex} onChange={event => setGrantRegex(event.target.checked)} />
+            <Button type="submit" sx={{ alignSelf: 'flex-start' }}>Grant writer</Button>
+          </Stack>
+        </Box>
+        <Stack spacing={0.75}>{state.grants.map(grant => <Sheet key={`${grant.ownerId}:${grant.namespace}:${grant.regex || false}`} variant="outlined" sx={{ p: 1.5, borderRadius: 'sm' }}><Stack direction="row" alignItems="center"><Typography sx={{ flex: 1 }}>{ownerName(grant.ownerId)} · {grant.namespace}{grant.regex ? ' (regex)' : ''}</Typography><Button size="sm" color="danger" variant="plain" onClick={() => void Submit(`/v1/access/grants?${new URLSearchParams({ ownerType: 'user', ownerId: grant.ownerId, namespace: grant.namespace, regex: String(Boolean(grant.regex)) })}`, 'DELETE', undefined, 'Grant removed.')}>Remove</Button></Stack></Sheet>)}</Stack>
+        </Stack></Sheet>
+        <Sheet component="details" variant="outlined" sx={section}><Typography component="summary">Recent access activity</Typography><Stack spacing={0.5} sx={{ mt: 1 }}>{(state.audit || []).slice().reverse().map(event => <Typography key={event.id} level="body-sm">{new Date(event.time).toLocaleString()} · {event.actorName} · {event.operation}{event.namespace ? ` · ${event.namespace}` : ''}</Typography>)}</Stack></Sheet>
+      </>}
+    </>}
+  </Stack>;
+}

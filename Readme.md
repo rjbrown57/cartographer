@@ -63,11 +63,11 @@ notes:
 
 Legacy `links:` entries are still supported and are normalized into notes.
 
-### Admin Panel
+### Access and administration
 
-The admin panel is used for operational controls such as markdown templates and namespace deletion. Admin actions require a token.
+The Tools drawer has an **Access** tab for local accounts, browser sessions, personal API keys, and namespace writer grants. Reading remains public. Signed-in users can create namespaces; an instance admin grants writers access to existing namespaces. Instance admins can manage accounts and grants, and human writers can manage shared templates.
 
-Configure the token in YAML:
+Configure the bootstrap token in YAML:
 
 ```yaml
 cartographer:
@@ -81,6 +81,14 @@ Or use an environment variable:
 ```bash
 CARTOGRAPHER_ADMIN_TOKEN="change-me" ./cartographer serve -c example
 ```
+
+On first use, open **Tools → Access** and enter the token to create the first administrator with a username and password. The bootstrap token stops authenticating after that account is created. An administrator then creates other accounts and assigns initial passwords. Passwords must contain 12 to 72 bytes; administrators can optionally set a password expiry. Users can change their own passwords in Access.
+
+Cartographer stores HTTP access state in the existing BoltDB database, alongside notes. Back up the database to preserve accounts, password hashes, session and key verifiers, grants, and audit history.
+
+Personal API keys are shown once when issued. Send them to the HTTP API in `Authorization: Bearer <key>`. Keys inherit the user's current permissions and may have an optional expiry. Writer grants can name one namespace or use a regular expression that must match the entire namespace. Browser mutations use the same-origin session cookie and a request-verification header supplied by the UI.
+
+This first implementation enforces access on **HTTP routes only**. Direct gRPC clients, including the existing CLI and explorers, are unchanged and bypass these checks. Restrict the gRPC listener to trusted callers or networks if writes must be protected.
 
 ## Deployment
 

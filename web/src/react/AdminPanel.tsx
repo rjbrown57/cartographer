@@ -6,26 +6,26 @@ import { getCacheKeys, invalidateCache, isNoteCacheEnabled, setNoteCacheEnabled 
 import { GetColor, SetColor, type ColorScope } from '../preferences/colors.js';
 import { RenderMarkdown } from '../shared/markdown.js';
 import { GetNoteSortMode, SetNoteSortMode, type NoteSortMode } from '../preferences/noteSort.js';
-import { GetAdminSession, GetNamespaces, RequestJSON, type AdminSession } from './api.js';
+import { EmptyAdminSession, GetAdminSession, GetNamespaces, RequestJSON, type AdminSession } from './api.js';
+import { AccessPanel } from './AccessPanel.js';
 
 type Template = { id: string; name: string; description?: string; body: string; tags?: string[] };
-type TabName = 'templates' | 'namespaces' | 'colors' | 'cache';
+type TabName = 'access' | 'templates' | 'namespaces' | 'colors';
 
-// AdminPanel manages sessions, templates, namespaces, and browser preferences.
+// AdminPanel manages access, templates, namespaces, and browser preferences.
 export function AdminPanel({ notes, noteCount, cardStyle, onCardStyleChange, onSortChange, onSessionChange, onNamespaceChange, onColorChange }: {
   notes: NoteData[];
   noteCount: number;
   cardStyle: string;
   onCardStyleChange: (value: string) => void;
   onSortChange: (value: NoteSortMode) => void;
-  onSessionChange: (admin: boolean) => void;
+  onSessionChange: (session: AdminSession) => void;
   onNamespaceChange: () => void;
   onColorChange: () => void;
 }): React.JSX.Element {
   const [open, setOpen] = useState(false);
-  const [session, setSession] = useState<AdminSession>({ admin: false, configured: false });
-  const [token, setToken] = useState('');
-  const [tab, setTab] = useState<TabName>('colors');
+  const [session, setSession] = useState<AdminSession>(EmptyAdminSession);
+  const [tab, setTab] = useState<TabName>('access');
   const [sort, setSort] = useState<NoteSortMode>(GetNoteSortMode);
   const [templates, setTemplates] = useState<Template[]>([]);
   const [namespaces, setNamespaces] = useState<string[]>([]);
@@ -41,29 +41,14 @@ export function AdminPanel({ notes, noteCount, cardStyle, onCardStyleChange, onS
   const { mode, setMode } = useColorScheme();
 
   useEffect(() => {
-    void GetAdminSession().then(value => { setSession(value); onSessionChange(value.admin); }).catch(() => setStatus('Unable to check admin session.'));
+    void GetAdminSession().then(value => { setSession(value); onSessionChange(value); }).catch(() => setStatus('Unable to check access session.'));
   }, [onSessionChange]);
 
   useEffect(() => {
-    if (!open || !session.admin) return;
-    void RequestJSON<{ templates: Template[] }>('/v1/admin/templates').then(value => setTemplates(value.templates || [])).catch(() => setStatus('Unable to load templates.'));
+    if (!open) return;
+    if (session.canManageTemplates) void RequestJSON<{ templates: Template[] }>('/v1/admin/templates').then(value => setTemplates(value.templates || [])).catch(() => setStatus('Unable to load templates.'));
     void GetNamespaces().then(setNamespaces).catch(() => setStatus('Unable to load namespaces.'));
-  }, [open, session.admin]);
-
-  // Login starts an admin session with the existing token endpoint.
-  async function Login(event: React.FormEvent): Promise<void> {
-    event.preventDefault();
-    try {
-      const next = await RequestJSON<AdminSession>('/v1/admin/session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
-      setSession(next); onSessionChange(next.admin); setToken(''); setStatus('');
-    } catch { setStatus('Unable to sign in. Check the admin token.'); }
-  }
-
-  // Logout ends the current admin session.
-  async function Logout(): Promise<void> {
-    try { await RequestJSON('/v1/admin/session', { method: 'DELETE' }); setSession({ ...session, admin: false }); setTab('colors'); onSessionChange(false); setStatus('Signed out.'); }
-    catch { setStatus('Unable to sign out.'); }
-  }
+  }, [open, session.canManageTemplates]);
 
   // EditTemplate fills the form with an existing template or clears it for a new one.
   function EditTemplate(template: Template | null): void {
@@ -114,17 +99,15 @@ export function AdminPanel({ notes, noteCount, cardStyle, onCardStyleChange, onS
 
   return <>
     <Tooltip title="Tools"><IconButton variant="outlined" className="joy-header-action" aria-label="Open tools" onClick={() => setOpen(true)}><i className="bi bi-sliders" /></IconButton></Tooltip>
-    <Drawer open={open} anchor="right" size="md" onClose={() => setOpen(false)} sx={{ '--Drawer-horizontalSize': 'min(780px, 100vw)' }}>
+    <Drawer open={open} anchor="right" size="md" onClose={() => setOpen(false)} sx={{ '--Drawer-horizontalSize': '100vw' }}>
       <Sheet className="joy-tools" sx={{ height: '100%', overflowY: 'auto', p: 2.5 }}>
         <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 2 }}><Typography level="h2" sx={{ flex: 1 }}>Tools</Typography><IconButton variant="plain" aria-label="Close tools" onClick={() => setOpen(false)}><i className="bi bi-x-lg" /></IconButton></Stack>
         {status && <Alert color={status.startsWith('Unable') ? 'danger' : 'success'} sx={{ mb: 2 }}>{status}</Alert>}
-        {!session.configured && <Typography color="neutral">Admin authentication is not configured.</Typography>}
-        {session.configured && !session.admin && <Box component="form" onSubmit={event => void Login(event)}><Stack spacing={1.5}><FormControl><FormLabel>Admin token</FormLabel><Input type="password" autoComplete="current-password" value={token} onChange={event => setToken(event.target.value)} /></FormControl><Button type="submit">Sign in</Button></Stack></Box>}
-        {session.admin && <Stack direction="row" justifyContent="flex-end" sx={{ mb: 1 }}><Button variant="outlined" color="neutral" onClick={() => void Logout()}>Sign out</Button></Stack>}
           <Tabs value={tab} onChange={(_, value) => { if (value) setTab(value as TabName); }}>
-            <TabList sx={{ overflowX: 'auto' }}>{(session.admin ? ['namespaces', 'colors', 'templates'] : ['colors']).map(value => <Tab key={value} value={value} sx={{ textTransform: 'capitalize' }}>{value === 'colors' ? 'Preferences' : value}</Tab>)}</TabList>
+            <TabList sx={{ overflowX: 'auto' }}>{['access', ...(session.admin ? ['namespaces'] : []), 'colors', ...(session.canManageTemplates ? ['templates'] : [])].map(value => <Tab key={value} value={value} sx={{ textTransform: 'capitalize' }}>{value === 'colors' ? 'Preferences' : value === 'access' ? 'Access' : value}</Tab>)}</TabList>
           </Tabs>
-          {session.admin && tab === 'templates' && <Stack component="details" spacing={2} sx={{ pt: 2 }}>
+          {tab === 'access' && <AccessPanel session={session} onSessionChange={next => { setSession(next); onSessionChange(next); if (!next.user) setTab('access'); }} onNamespaceChange={onNamespaceChange} />}
+          {session.canManageTemplates && tab === 'templates' && <Stack component="details" spacing={2} sx={{ pt: 2 }}>
             <Typography component="summary" level="title-lg">Markdown templates</Typography>
             {templates.map(template => <Sheet key={template.id} variant="outlined" sx={{ p: 1.25, borderRadius: 'sm' }}><Stack direction="row" alignItems="center" spacing={1}><Typography level="title-sm" sx={{ flex: 1 }}>{template.name}</Typography><Button size="sm" variant="plain" onClick={() => EditTemplate(template)}>Edit</Button><Button size="sm" variant="plain" color="danger" onClick={() => void DeleteTemplate(template)}>Delete</Button></Stack>{template.description && <Typography level="body-sm">{template.description}</Typography>}</Sheet>)}
             <Divider />

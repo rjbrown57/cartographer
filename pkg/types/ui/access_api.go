@@ -1,0 +1,638 @@
+package ui
+
+import (
+	"errors"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	proto "github.com/rjbrown57/cartographer/pkg/proto/cartographer/v1"
+)
+
+type accessUserRequest struct {
+	Username          string     `json:"username"`
+	Name              string     `json:"name"`
+	Email             string     `json:"email"`
+	Password          string     `json:"password"`
+	PasswordExpiresAt *time.Time `json:"passwordExpiresAt"`
+	Admin             bool       `json:"admin"`
+}
+
+type accessKeyRequest struct {
+	OwnerType string     `json:"ownerType"`
+	OwnerID   string     `json:"ownerId"`
+	Name      string     `json:"name"`
+	ExpiresAt *time.Time `json:"expiresAt"`
+}
+
+// accessError maps storage and policy failures to HTTP status codes.
+func accessError(c *gin.Context, err error) {
+	status := http.StatusBadRequest
+	switch {
+	case errors.Is(err, errAccessConflict):
+		status = http.StatusConflict
+	case errors.Is(err, errAccessNotFound):
+		status = http.StatusNotFound
+	case errors.Is(err, errAccessForbidden):
+		status = http.StatusForbidden
+	default:
+		status = http.StatusInternalServerError
+	}
+	message := err.Error()
+	if status == http.StatusInternalServerError {
+		message = "Unable to update access state"
+	}
+	c.JSON(status, gin.H{"status": status, "message": message})
+}
+
+// requireSignedIn protects self-service account and key operations.
+func (a *accessManager) requireSignedIn() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		actor := a.principal(c)
+		if actor == nil || actor.Type != "user" {
+			denyAccess(c, actor)
+			return
+		}
+		if !safeMutation(c, actor) {
+			return
+		}
+		c.Set("accessActor", *actor)
+		c.Next()
+	}
+}
+
+// currentActor retrieves the principal placed on a protected request.
+func currentActor(c *gin.Context) accessPrincipal {
+	value, _ := c.Get("accessActor")
+	actor, _ := value.(accessPrincipal)
+	return actor
+}
+
+// sessionResponse returns current browser capabilities for desktop and note views.
+func (a *accessManager) sessionResponse(actor *accessPrincipal) accessSessionResponse {
+	a.store.mu.RLock()
+	defer a.store.mu.RUnlock()
+	response := accessSessionResponse{Admin: actor != nil && actor.Admin, Configured: a.legacy.configured() || len(a.store.state.Users) > 0, Bootstrap: len(a.store.state.Users) == 0 && a.legacy.configured(), WriterNamespaces: []string{}, WriterPatterns: []string{}}
+	if actor == nil {
+		return response
+	}
+	if actor.Type == "user" {
+		user := a.store.state.Users[actor.ID].accessUser
+		response.User = &user
+		response.CanCreateNamespace = true
+	}
+	for _, grant := range a.store.state.Grants {
+		if grant.OwnerType == actor.Type && grant.OwnerID == actor.ID {
+			if !grant.Regex {
+				response.WriterNamespaces = append(response.WriterNamespaces, grant.Namespace)
+			} else {
+				response.WriterPatterns = append(response.WriterPatterns, grant.Namespace)
+			}
+		}
+	}
+	slices.Sort(response.WriterNamespaces)
+	response.CanManageTemplates = actor.Admin || actor.Type == "user" && (len(response.WriterNamespaces) > 0 || len(response.WriterPatterns) > 0)
+	return response
+}
+
+// getAccessSession reports login and namespace permissions without exposing secrets.
+func (a *accessManager) getAccessSession(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, a.sessionResponse(a.principal(c)))
+}
+
+// setAccessCookie issues an opaque browser-session cookie like the prior admin flow.
+func setAccessCookie(c *gin.Context, token string) {
+	http.SetCookie(c.Writer, &http.Cookie{Name: accessSessionCookie, Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: c.Request.TLS != nil})
+}
+
+// clearAccessCookie removes the browser's current session cookie.
+func clearAccessCookie(c *gin.Context) {
+	http.SetCookie(c.Writer, &http.Cookie{Name: accessSessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: c.Request.TLS != nil})
+}
+
+// bootstrapAccess creates the first administrator using the configured admin token.
+func (a *accessManager) bootstrapAccess(c *gin.Context) {
+	var request struct {
+		Token string `json:"token"`
+		accessUserRequest
+	}
+	if err := c.ShouldBindJSON(&request); err != nil || !a.legacy.authenticateAdminToken(request.Token) {
+		c.JSON(http.StatusUnauthorized, gin.H{"message": "Invalid bootstrap token"})
+		return
+	}
+	username := strings.TrimSpace(request.Username)
+	if username == "" || strings.ContainsAny(username, " \t\r\n") {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "A username without spaces is required"})
+		return
+	}
+	hash, err := hashPassword(request.Password)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	token, err := randomCredential("")
+	if err != nil {
+		accessError(c, err)
+		return
+	}
+	user := storedUser{accessUser: accessUser{ID: uuid.NewString(), Username: username, Name: strings.TrimSpace(request.Name), Email: strings.TrimSpace(request.Email), Admin: true}, PasswordHash: hash}
+	if user.Name == "" {
+		user.Name = username
+	}
+	err = a.store.mutateAccessState(func(state *accessState) error {
+		if len(state.Users) > 0 {
+			return errAccessConflict
+		}
+		state.Users[user.ID] = user
+		state.Sessions[credentialHash(token)] = accessSession{Hash: credentialHash(token), UserID: user.ID, CreatedAt: time.Now().UTC()}
+		appendAudit(state, accessPrincipal{Type: "user", ID: user.ID, Name: user.Name, Admin: true}, "access.bootstrap", "", user.ID)
+		return nil
+	})
+	if err != nil {
+		accessError(c, err)
+		return
+	}
+	clearAdminCookie(c)
+	setAccessCookie(c, token)
+	c.JSON(http.StatusCreated, a.sessionResponse(&accessPrincipal{Type: "user", ID: user.ID, Name: user.Name, Admin: true}))
+}
+
+// loginAccess exchanges local username and password for an individual session.
+func (a *accessManager) loginAccess(c *gin.Context) {
+	var request struct{ Username, Password string }
+	if err := c.ShouldBindJSON(&request); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid login payload"})
+		return
+	}
+	attemptKey := loginAttemptKey(c, request.Username)
+	if !a.loginAllowed(attemptKey) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"message": "Too many sign-in attempts. Try again later."})
+		return
+	}
+	a.store.mu.RLock()
+	var user storedUser
+	for _, candidate := range a.store.state.Users {
+		if strings.EqualFold(candidate.Username, strings.TrimSpace(request.Username)) {
+			user = candidate
+			break
+		}
+	}
+	a.store.mu.RUnlock()
+	if user.ID == "" || !validPassword(user, request.Password, time.Now()) {
+		a.recordLoginAttempt(attemptKey, false)
+		c.JSON(http.StatusUnauthorized, gin.H{"message": "Invalid username or password"})
+		return
+	}
+	token, err := randomCredential("")
+	if err != nil {
+		accessError(c, err)
+		return
+	}
+	a.recordLoginAttempt(attemptKey, true)
+	err = a.store.mutateAccessState(func(state *accessState) error {
+		current, ok := activeUser(*state, user.ID, time.Now())
+		if !ok || current.PasswordHash != user.PasswordHash {
+			return errAccessForbidden
+		}
+		state.Sessions[credentialHash(token)] = accessSession{Hash: credentialHash(token), UserID: user.ID, CreatedAt: time.Now().UTC()}
+		appendAudit(state, accessPrincipal{Type: "user", ID: user.ID, Name: user.Name}, "access.login", "", user.ID)
+		return nil
+	})
+	if err != nil {
+		accessError(c, err)
+		return
+	}
+	setAccessCookie(c, token)
+	c.JSON(http.StatusOK, a.sessionResponse(&accessPrincipal{Type: "user", ID: user.ID, Name: user.Name, Admin: user.Admin}))
+}
+
+// logoutAccess invalidates only the current browser session.
+func (a *accessManager) logoutAccess(c *gin.Context) {
+	if cookie, err := c.Cookie(accessSessionCookie); err == nil {
+		if err := a.store.mutateAccessState(func(state *accessState) error {
+			delete(state.Sessions, credentialHash(cookie))
+			return nil
+		}); err != nil {
+			accessError(c, err)
+			return
+		}
+	}
+	clearAccessCookie(c)
+	clearAdminCookie(c)
+	c.JSON(http.StatusOK, a.sessionResponse(nil))
+}
+
+// getAccessState returns administration data or the caller's own keys and grants.
+func (a *accessManager) getAccessState(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	actor := a.principal(c)
+	if actor == nil || actor.Type != "user" {
+		denyAccess(c, actor)
+		return
+	}
+	a.store.mu.RLock()
+	defer a.store.mu.RUnlock()
+	keys := make([]accessKey, 0)
+	for _, key := range a.store.state.Keys {
+		if actor.Admin || key.OwnerType == "user" && key.OwnerID == actor.ID {
+			keys = append(keys, key.accessKey)
+		}
+	}
+	slices.SortFunc(keys, func(a, b accessKey) int { return a.CreatedAt.Compare(b.CreatedAt) })
+	response := gin.H{"keys": keys, "grants": a.store.state.Grants, "namespaces": a.store.state.Namespaces}
+	if actor.Admin {
+		response["users"] = sortedUsers(a.store.state)
+		start := max(0, len(a.store.state.Audit)-100)
+		response["audit"] = a.store.state.Audit[start:]
+	} else {
+		response["grants"] = slices.Collect(func(yield func(accessGrant) bool) {
+			for _, grant := range a.store.state.Grants {
+				if grant.OwnerType == "user" && grant.OwnerID == actor.ID && !yield(grant) {
+					return
+				}
+			}
+		})
+		owned := make(map[string]accessNamespace)
+		for name, namespace := range a.store.state.Namespaces {
+			if namespace.CreatorID == actor.ID {
+				owned[name] = namespace
+			}
+		}
+		response["namespaces"] = owned
+	}
+	c.JSON(http.StatusOK, response)
+}
+
+// changeAccessPassword verifies the current password and revokes other sessions.
+func (a *accessManager) changeAccessPassword(c *gin.Context) {
+	actor := currentActor(c)
+	var request struct{ CurrentPassword, Password string }
+	if err := c.ShouldBindJSON(&request); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid password payload"})
+		return
+	}
+	hash, err := hashPassword(request.Password)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	err = a.store.mutateAccessState(func(state *accessState) error {
+		user, ok := state.Users[actor.ID]
+		if !ok || !validPassword(user, request.CurrentPassword, time.Now()) {
+			return errAccessForbidden
+		}
+		user.PasswordHash = hash
+		user.PasswordExpiresAt = nil
+		state.Users[user.ID] = user
+		for id, session := range state.Sessions {
+			if session.UserID == user.ID && id != actor.Session {
+				delete(state.Sessions, id)
+			}
+		}
+		appendAudit(state, actor, "access.password.change", "", actor.ID)
+		return nil
+	})
+	if err != nil {
+		accessError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
+}
+
+// createAccessUser lets an admin add a local account with an optional password expiry.
+func (a *accessManager) createAccessUser(c *gin.Context) {
+	actor := currentActor(c)
+	var request accessUserRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid user payload"})
+		return
+	}
+	request.Username = strings.TrimSpace(request.Username)
+	if request.Username == "" || strings.ContainsAny(request.Username, " \t\r\n") || request.PasswordExpiresAt != nil && !request.PasswordExpiresAt.After(time.Now()) {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid username or password expiry"})
+		return
+	}
+	hash, err := hashPassword(request.Password)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	user := storedUser{accessUser: accessUser{ID: uuid.NewString(), Username: request.Username, Name: strings.TrimSpace(request.Name), Email: strings.TrimSpace(request.Email), PasswordExpiresAt: request.PasswordExpiresAt, Admin: request.Admin}, PasswordHash: hash}
+	if user.Name == "" {
+		user.Name = user.Username
+	}
+	err = a.store.mutateAccessState(func(state *accessState) error {
+		if usernameExists(*state, user.Username) {
+			return errAccessConflict
+		}
+		state.Users[user.ID] = user
+		appendAudit(state, actor, "user.create", "", user.ID)
+		return nil
+	})
+	if err != nil {
+		accessError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, user.accessUser)
+}
+
+// adminCount counts active administrators before a demotion or deletion.
+func adminCount(state accessState) int {
+	count := 0
+	for _, user := range state.Users {
+		if user.Admin {
+			count++
+		}
+	}
+	return count
+}
+
+// durableAdminCount keeps one administrator whose password will not expire.
+func durableAdminCount(state accessState) int {
+	count := 0
+	for _, user := range state.Users {
+		if user.Admin && user.PasswordExpiresAt == nil {
+			count++
+		}
+	}
+	return count
+}
+
+// updateAccessUser changes a user's profile or admin status while retaining an admin.
+func (a *accessManager) updateAccessUser(c *gin.Context) {
+	actor := currentActor(c)
+	var request struct {
+		Name  string `json:"name"`
+		Email string `json:"email"`
+		Admin bool   `json:"admin"`
+	}
+	if err := c.ShouldBindJSON(&request); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid user payload"})
+		return
+	}
+	err := a.store.mutateAccessState(func(state *accessState) error {
+		user, ok := state.Users[c.Param("id")]
+		if !ok {
+			return errAccessNotFound
+		}
+		if user.Admin && !request.Admin && adminCount(*state) <= 1 {
+			return errAccessForbidden
+		}
+		user.Name = strings.TrimSpace(request.Name)
+		if user.Name == "" {
+			user.Name = user.Username
+		}
+		user.Email = strings.TrimSpace(request.Email)
+		user.Admin = request.Admin
+		state.Users[user.ID] = user
+		if durableAdminCount(*state) == 0 {
+			return errAccessForbidden
+		}
+		appendAudit(state, actor, "user.update", "", user.ID)
+		return nil
+	})
+	if err != nil {
+		accessError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
+}
+
+// deleteAccessUser removes an account and credentials but preserves audit snapshots.
+func (a *accessManager) deleteAccessUser(c *gin.Context) {
+	actor := currentActor(c)
+	err := a.store.mutateAccessState(func(state *accessState) error {
+		user, ok := state.Users[c.Param("id")]
+		if !ok {
+			return errAccessNotFound
+		}
+		if user.Admin && adminCount(*state) <= 1 {
+			return errAccessForbidden
+		}
+		delete(state.Users, user.ID)
+		if durableAdminCount(*state) == 0 {
+			return errAccessForbidden
+		}
+		for id, session := range state.Sessions {
+			if session.UserID == user.ID {
+				delete(state.Sessions, id)
+			}
+		}
+		for id, key := range state.Keys {
+			if key.OwnerType == "user" && key.OwnerID == user.ID {
+				delete(state.Keys, id)
+			}
+		}
+		state.Grants = slices.DeleteFunc(state.Grants, func(grant accessGrant) bool { return grant.OwnerType == "user" && grant.OwnerID == user.ID })
+		appendAudit(state, actor, "user.delete", "", user.ID)
+		return nil
+	})
+	if err != nil {
+		accessError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
+}
+
+// resetAccessPassword replaces a password and revokes the user's sessions and keys.
+func (a *accessManager) resetAccessPassword(c *gin.Context) {
+	actor := currentActor(c)
+	var request struct {
+		Password          string     `json:"password"`
+		PasswordExpiresAt *time.Time `json:"passwordExpiresAt"`
+	}
+	if err := c.ShouldBindJSON(&request); err != nil || request.PasswordExpiresAt != nil && !request.PasswordExpiresAt.After(time.Now()) {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid password reset"})
+		return
+	}
+	hash, err := hashPassword(request.Password)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	err = a.store.mutateAccessState(func(state *accessState) error {
+		user, ok := state.Users[c.Param("id")]
+		if !ok {
+			return errAccessNotFound
+		}
+		user.PasswordHash = hash
+		user.PasswordExpiresAt = request.PasswordExpiresAt
+		state.Users[user.ID] = user
+		if durableAdminCount(*state) == 0 {
+			return errAccessForbidden
+		}
+		for id, session := range state.Sessions {
+			if session.UserID == user.ID {
+				delete(state.Sessions, id)
+			}
+		}
+		for id, key := range state.Keys {
+			if key.OwnerType == "user" && key.OwnerID == user.ID {
+				delete(state.Keys, id)
+			}
+		}
+		appendAudit(state, actor, "user.password.reset", "", user.ID)
+		return nil
+	})
+	if err != nil {
+		accessError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
+}
+
+// addAccessGrant gives one existing user an exact or regex namespace writer grant.
+func (a *accessManager) addAccessGrant(c *gin.Context) {
+	actor := currentActor(c)
+	var grant accessGrant
+	if err := c.ShouldBindJSON(&grant); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid grant"})
+		return
+	}
+	if grant.Regex {
+		if len(grant.Namespace) > 256 {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "Pattern is too long"})
+			return
+		}
+		if _, err := regexp.Compile("^(?:" + grant.Namespace + ")$"); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid regular expression"})
+			return
+		}
+	} else {
+		namespace, err := proto.GetNamespace(grant.Namespace)
+		if err != nil || namespace == adminNamespace || namespace != grant.Namespace {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid namespace"})
+			return
+		}
+	}
+	err := a.store.mutateAccessState(func(state *accessState) error {
+		if grant.OwnerType != "user" {
+			return errAccessForbidden
+		}
+		if _, ok := state.Users[grant.OwnerID]; !ok {
+			return errAccessNotFound
+		}
+		if slices.Contains(state.Grants, grant) {
+			return errAccessConflict
+		}
+		state.Grants = append(state.Grants, grant)
+		appendAudit(state, actor, "grant.add", grant.Namespace, grant.OwnerID)
+		return nil
+	})
+	if err != nil {
+		accessError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, grant)
+}
+
+// deleteAccessGrant removes one exact namespace writer grant.
+func (a *accessManager) deleteAccessGrant(c *gin.Context) {
+	actor := currentActor(c)
+	ownerType, ownerID, namespace := c.Query("ownerType"), c.Query("ownerId"), c.Query("namespace")
+	regex := c.Query("regex") == "true"
+	err := a.store.mutateAccessState(func(state *accessState) error {
+		before := len(state.Grants)
+		state.Grants = slices.DeleteFunc(state.Grants, func(grant accessGrant) bool {
+			return grant.OwnerType == ownerType && grant.OwnerID == ownerID && grant.Namespace == namespace && grant.Regex == regex
+		})
+		if len(state.Grants) == before {
+			return errAccessNotFound
+		}
+		appendAudit(state, actor, "grant.delete", namespace, ownerID)
+		return nil
+	})
+	if err != nil {
+		accessError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
+}
+
+// issueAccessKey gives the caller a personal bearer key.
+func (a *accessManager) issueAccessKey(c *gin.Context) {
+	actor := currentActor(c)
+	var request accessKeyRequest
+	if err := c.ShouldBindJSON(&request); err != nil || strings.TrimSpace(request.Name) == "" || request.ExpiresAt != nil && !request.ExpiresAt.After(time.Now()) {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid key request"})
+		return
+	}
+	if request.OwnerType == "user" && request.OwnerID == "" {
+		request.OwnerID = actor.ID
+	}
+	if request.OwnerType == "" {
+		request.OwnerType, request.OwnerID = "user", actor.ID
+	}
+	if request.OwnerType != "user" || request.OwnerID != actor.ID {
+		c.JSON(http.StatusForbidden, gin.H{"message": "Cannot issue a key for this owner"})
+		return
+	}
+	secret, err := randomCredential("carto_")
+	if err != nil {
+		accessError(c, err)
+		return
+	}
+	key := storedKey{accessKey: accessKey{ID: uuid.NewString(), OwnerType: request.OwnerType, OwnerID: request.OwnerID, Name: strings.TrimSpace(request.Name), ExpiresAt: request.ExpiresAt, CreatedAt: time.Now().UTC()}, Hash: credentialHash(secret)}
+	err = a.store.mutateAccessState(func(state *accessState) error {
+		if _, ok := state.Users[key.OwnerID]; !ok {
+			return errAccessNotFound
+		}
+		state.Keys[key.ID] = key
+		appendAudit(state, actor, "key.issue", "", key.ID)
+		return nil
+	})
+	if err != nil {
+		accessError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"key": key.accessKey, "secret": secret})
+}
+
+// revokeAccessKey removes one key owned by the caller or any key for an admin.
+func (a *accessManager) revokeAccessKey(c *gin.Context) {
+	actor := currentActor(c)
+	err := a.store.mutateAccessState(func(state *accessState) error {
+		key, ok := state.Keys[c.Param("id")]
+		if !ok {
+			return errAccessNotFound
+		}
+		if !actor.Admin && !(key.OwnerType == "user" && key.OwnerID == actor.ID) {
+			return errAccessForbidden
+		}
+		delete(state.Keys, key.ID)
+		appendAudit(state, actor, "key.revoke", "", key.ID)
+		return nil
+	})
+	if err != nil {
+		accessError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
+}
+
+// revokeAccessUserKeys revokes every personal API key for one account.
+func (a *accessManager) revokeAccessUserKeys(c *gin.Context) {
+	actor := currentActor(c)
+	err := a.store.mutateAccessState(func(state *accessState) error {
+		if _, ok := state.Users[c.Param("id")]; !ok {
+			return errAccessNotFound
+		}
+		for id, key := range state.Keys {
+			if key.OwnerType == "user" && key.OwnerID == c.Param("id") {
+				delete(state.Keys, id)
+			}
+		}
+		appendAudit(state, actor, "key.revoke.all", "", c.Param("id"))
+		return nil
+	})
+	if err != nil {
+		accessError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
+}
