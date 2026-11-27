@@ -98,10 +98,10 @@ export function AdminPanel({ notes, noteCount, cardStyle, onCardStyleChange, onS
   ];
 
   return <>
-    <Tooltip title="Tools"><IconButton variant="outlined" className="joy-header-action" aria-label="Open tools" onClick={() => setOpen(true)}><i className="bi bi-sliders" /></IconButton></Tooltip>
+    <Tooltip title="Settings"><IconButton variant="outlined" className="joy-header-action" aria-label="Open settings" onClick={() => setOpen(true)}><i className="bi bi-sliders" /></IconButton></Tooltip>
     <Drawer open={open} anchor="right" size="md" onClose={() => setOpen(false)} sx={{ '--Drawer-horizontalSize': '100vw' }}>
       <Sheet className="joy-tools" sx={{ height: '100%', overflowY: 'auto', p: 2.5 }}>
-        <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 2 }}><Typography level="h2" sx={{ flex: 1 }}>Tools</Typography><IconButton variant="plain" aria-label="Close tools" onClick={() => setOpen(false)}><i className="bi bi-x-lg" /></IconButton></Stack>
+        <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 2 }}><Typography level="h2" sx={{ flex: 1 }}>Settings</Typography><IconButton variant="plain" aria-label="Close settings" onClick={() => setOpen(false)}><i className="bi bi-x-lg" /></IconButton></Stack>
         {status && <Alert color={status.startsWith('Unable') ? 'danger' : 'success'} sx={{ mb: 2 }}>{status}</Alert>}
           <Tabs value={tab} onChange={(_, value) => { if (value) setTab(value as TabName); }}>
             <TabList sx={{ overflowX: 'auto' }}>{['access', ...(session.admin ? ['namespaces'] : []), 'colors', ...(session.canManageTemplates ? ['templates'] : [])].map(value => <Tab key={value} value={value} sx={{ textTransform: 'capitalize' }}>{value === 'colors' ? 'Preferences' : value === 'access' ? 'Access' : value}</Tab>)}</TabList>

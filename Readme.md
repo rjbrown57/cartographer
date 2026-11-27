@@ -65,7 +65,7 @@ Legacy `links:` entries are still supported and are normalized into notes.
 
 ### Access and administration
 
-The Tools drawer has an **Access** tab for local accounts, browser sessions, personal API keys, and namespace writer grants. Reading remains public. Signed-in users can create namespaces; an instance admin grants writers access to existing namespaces. Instance admins can manage accounts and grants, and human writers can manage shared templates.
+The Settings drawer has an **Access** tab for local accounts, browser sessions, personal API keys, and namespace writer grants. Reading remains public. Signed-in users can create namespaces; an instance admin grants writers access to existing namespaces. Instance admins can manage accounts and grants, and human writers can manage shared templates.
 
 Configure the bootstrap token in YAML:
 
@@ -82,7 +82,7 @@ Or use an environment variable:
 CARTOGRAPHER_ADMIN_TOKEN="change-me" ./cartographer serve -c example
 ```
 
-On first use, open **Tools → Access** and enter the token to create the first administrator with a username and password. The bootstrap token stops authenticating after that account is created. An administrator then creates other accounts and assigns initial passwords. Passwords must contain 12 to 72 bytes; administrators can optionally set a password expiry. Users can change their own passwords in Access.
+On first use, open **Settings → Access** and enter the token to create the first administrator with a username and password. The bootstrap token stops authenticating after that account is created. An administrator then creates other accounts and assigns initial passwords. Passwords must contain 12 to 72 bytes; administrators can optionally set a password expiry. Users can change their own passwords in Access.
 
 Cartographer stores HTTP access state in the existing BoltDB database, alongside notes. Back up the database to preserve accounts, password hashes, session and key verifiers, grants, and audit history.
 
