@@ -134,7 +134,9 @@ func (b *NoteBuilder) WithAnnotations(annotations map[string]string) *NoteBuilde
 // Build creates a new Note from the builder.
 func (b *NoteBuilder) Build() (*Note, error) {
 	if b.note.Title == "" && b.note.Url != "" {
-		b.note.SetTitle()
+		if err := b.note.SetTitle(); err != nil {
+			return nil, err
+		}
 	}
 
 	if b.note.Id == "" && b.note.Url != "" {
@@ -152,20 +154,21 @@ func (b *NoteBuilder) Build() (*Note, error) {
 	return b.note, nil
 }
 
-// SetTitle sets the title for the note.
-func (n *Note) SetTitle() {
+// SetTitle derives a note title from its URL, returning malformed URLs to the caller.
+func (n *Note) SetTitle() error {
 
 	if n.Title != "" {
-		return
+		return nil
 	}
 
 	u, err := url.Parse(n.Url)
 	if err != nil {
-		log.Fatalf("error parsing url: %v", err)
+		return fmt.Errorf("invalid note URL: %w", err)
 	}
 
 	host := strings.TrimPrefix(u.Host, "www.")
 	n.Title = fmt.Sprintf("%s%s", host, u.Path)
+	return nil
 }
 
 // GetKey returns the key for the note to be used in cache/backend.

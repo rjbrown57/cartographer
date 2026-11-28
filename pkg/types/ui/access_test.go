@@ -2,11 +2,13 @@ package ui
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +17,113 @@ import (
 	"github.com/rjbrown57/cartographer/pkg/types/config"
 	bolt "go.etcd.io/bbolt"
 )
+
+// TestLoginAttemptBounds keeps anonymous username guesses out of the throttle map.
+func TestLoginAttemptBounds(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	access, err := newAccessManager(&config.WebConfig{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := gin.New()
+	router.POST("/login", access.loginAccess)
+	for i := 0; i < 25; i++ {
+		response := accessRequest(router, http.MethodPost, "/login", fmt.Sprintf(`{"username":"unknown-%d","password":"wrong"}`, i), nil, "")
+		if response.Code != http.StatusUnauthorized {
+			t.Fatalf("unknown username response: %d", response.Code)
+		}
+	}
+	if len(access.loginAttempts) != 0 {
+		t.Fatalf("unknown usernames created %d throttle entries", len(access.loginAttempts))
+	}
+	hash, err := hashPassword("correct horse battery staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := access.store.mutateAccessState(func(state *accessState) error {
+		state.Users["known-user"] = storedUser{accessUser: accessUser{ID: "known-user", Username: "known"}, PasswordHash: hash}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if response := accessRequest(router, http.MethodPost, "/login", `{"username":"known","password":"wrong"}`, nil, ""); response.Code != http.StatusUnauthorized {
+			t.Fatalf("failed login %d: %d", i, response.Code)
+		}
+	}
+	if response := accessRequest(router, http.MethodPost, "/login", `{"username":"known","password":"wrong"}`, nil, ""); response.Code != http.StatusTooManyRequests {
+		t.Fatalf("throttled login: %d", response.Code)
+	}
+	access.recordLoginAttempt("known-user:192.0.2.1", true)
+	for i := 0; i < maxLoginAttemptEntries+1; i++ {
+		access.recordLoginAttempt(fmt.Sprintf("known:%d", i), false)
+	}
+	if len(access.loginAttempts) != maxLoginAttemptEntries || access.loginAllowed("new-account:peer") {
+		t.Fatalf("throttle map exceeded its bound: %d", len(access.loginAttempts))
+	}
+	access.loginAttempts["known:0"] = loginAttempt{Failures: 5, Until: time.Now().Add(-time.Second)}
+	if !access.loginAllowed("new-account:peer") {
+		t.Fatal("expired throttle entries were not cleared")
+	}
+}
+
+// TestConcurrentNamespaceCreation allows only the first HTTP writer to create a namespace.
+func TestConcurrentNamespaceCreation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	access, err := newAccessManager(&config.WebConfig{Auth: config.AuthConfig{AdminToken: "bootstrap-secret"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := gin.New()
+	router.POST("/bootstrap", access.bootstrapAccess)
+	router.POST("/users", access.requireAccessAdmin(), access.createAccessUser)
+	router.POST("/login", access.loginAccess)
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+	router.POST("/notes", access.requireNoteWriter(nil), func(c *gin.Context) {
+		entered <- struct{}{}
+		<-release
+		c.Status(http.StatusCreated)
+	})
+	admin := accessRequest(router, http.MethodPost, "/bootstrap", `{"token":"bootstrap-secret","username":"root","password":"correct horse battery staple"}`, nil, "")
+	adminCookie := admin.Result().Cookies()[1]
+	for _, username := range []string{"alice", "bob"} {
+		created := accessRequest(router, http.MethodPost, "/users", fmt.Sprintf(`{"username":%q,"password":"another good password"}`, username), adminCookie, "")
+		if created.Code != http.StatusCreated {
+			t.Fatalf("create %s: %d", username, created.Code)
+		}
+	}
+	alice := accessRequest(router, http.MethodPost, "/login", `{"username":"alice","password":"another good password"}`, nil, "").Result().Cookies()[0]
+	bob := accessRequest(router, http.MethodPost, "/login", `{"username":"bob","password":"another good password"}`, nil, "").Result().Cookies()[0]
+	first := make(chan *httptest.ResponseRecorder, 1)
+	second := make(chan *httptest.ResponseRecorder, 1)
+	go func() { first <- accessRequest(router, http.MethodPost, "/notes", `{"namespace":"shared"}`, alice, "") }()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first writer did not reach note handler")
+	}
+	started := make(chan struct{})
+	go func() {
+		close(started)
+		second <- accessRequest(router, http.MethodPost, "/notes", `{"namespace":"shared"}`, bob, "")
+	}()
+	<-started
+	select {
+	case <-entered:
+		t.Fatal("second writer entered the new namespace before the first write committed")
+	case <-time.After(100 * time.Millisecond):
+	}
+	releaseOnce.Do(func() { close(release) })
+	if response := <-first; response.Code != http.StatusCreated {
+		t.Fatalf("first writer: %d", response.Code)
+	}
+	if response := <-second; response.Code != http.StatusForbidden {
+		t.Fatalf("second writer: %d", response.Code)
+	}
+}
 
 type testAccessArchive struct{ db *bolt.DB }
 
@@ -63,6 +172,9 @@ func TestAccessLifecycle(t *testing.T) {
 	adminCookie := bootstrap.Result().Cookies()[1]
 	if adminCookie.Name != accessSessionCookie {
 		t.Fatalf("unexpected bootstrap cookie: %v", bootstrap.Result().Cookies())
+	}
+	if response := accessRequest(router, http.MethodPost, "/v1/notes", `{"namespace":"bad-link","id":"malformed","url":"http://%"}`, adminCookie, ""); response.Code != http.StatusBadRequest {
+		t.Fatalf("malformed URL response: %d %s", response.Code, response.Body.String())
 	}
 	if response := accessRequest(router, http.MethodPost, "/v1/admin/session", `{"token":"bootstrap-secret"}`, nil, ""); response.Code != http.StatusForbidden {
 		t.Fatalf("bootstrap token still works: %d", response.Code)

@@ -5,7 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	bolt "go.etcd.io/bbolt"
+	"hash/fnv"
 	"io"
 	"net"
 	"net/http"
@@ -19,10 +19,12 @@ import (
 	proto "github.com/rjbrown57/cartographer/pkg/proto/cartographer/v1"
 	"github.com/rjbrown57/cartographer/pkg/types/client"
 	"github.com/rjbrown57/cartographer/pkg/types/config"
+	bolt "go.etcd.io/bbolt"
 )
 
 const accessSessionCookie = "cartographer_session"
 const accessRequestHeader = "X-Cartographer-Request"
+const maxLoginAttemptEntries = 4096
 
 var errAccessConflict = errors.New("access record already exists")
 var errAccessNotFound = errors.New("access record not found")
@@ -39,10 +41,11 @@ type accessPrincipal struct {
 }
 
 type accessManager struct {
-	store         *accessStore
-	legacy        *adminAuthenticator
-	attemptMu     sync.Mutex
-	loginAttempts map[string]loginAttempt
+	store          *accessStore
+	legacy         *adminAuthenticator
+	attemptMu      sync.Mutex
+	loginAttempts  map[string]loginAttempt
+	namespaceLocks [64]sync.Mutex
 }
 
 type loginAttempt struct {
@@ -70,25 +73,41 @@ func newAccessManager(webConfig *config.WebConfig, db *bolt.DB) (*accessManager,
 	return &accessManager{store: store, legacy: newAdminAuthenticator(webConfig), loginAttempts: make(map[string]loginAttempt)}, nil
 }
 
-// loginAllowed throttles repeated password guesses for one username and IP.
+// pruneLoginAttempts removes elapsed windows while the attempt mutex is held.
+func (a *accessManager) pruneLoginAttempts(now time.Time) {
+	for key, attempt := range a.loginAttempts {
+		if !now.Before(attempt.Until) {
+			delete(a.loginAttempts, key)
+		}
+	}
+}
+
+// loginAllowed throttles a known account and peer without unbounded tracking state.
 func (a *accessManager) loginAllowed(key string) bool {
 	a.attemptMu.Lock()
 	defer a.attemptMu.Unlock()
-	attempt := a.loginAttempts[key]
-	if time.Now().After(attempt.Until) {
+	now := time.Now()
+	attempt, exists := a.loginAttempts[key]
+	if exists && !now.Before(attempt.Until) {
 		delete(a.loginAttempts, key)
-		return true
+		exists = false
 	}
-	return attempt.Failures < 5
+	if exists {
+		return attempt.Failures < 5
+	}
+	if len(a.loginAttempts) >= maxLoginAttemptEntries {
+		a.pruneLoginAttempts(now)
+	}
+	return len(a.loginAttempts) < maxLoginAttemptEntries
 }
 
-// loginAttemptKey scopes password throttling to the direct peer and username.
-func loginAttemptKey(c *gin.Context, username string) string {
+// loginAttemptKey scopes password throttling to a known user ID and direct peer.
+func loginAttemptKey(c *gin.Context, userID string) string {
 	peer, _, err := net.SplitHostPort(c.Request.RemoteAddr)
 	if err != nil {
 		peer = c.Request.RemoteAddr
 	}
-	return strings.ToLower(strings.TrimSpace(username)) + ":" + peer
+	return userID + ":" + peer
 }
 
 // recordLoginAttempt resets a successful login or temporarily blocks failures.
@@ -100,11 +119,27 @@ func (a *accessManager) recordLoginAttempt(key string, success bool) {
 		return
 	}
 	attempt := a.loginAttempts[key]
-	if time.Now().After(attempt.Until) {
-		attempt = loginAttempt{Until: time.Now().Add(15 * time.Minute)}
+	now := time.Now()
+	if !now.Before(attempt.Until) {
+		if _, exists := a.loginAttempts[key]; !exists && len(a.loginAttempts) >= maxLoginAttemptEntries {
+			a.pruneLoginAttempts(now)
+			if len(a.loginAttempts) >= maxLoginAttemptEntries {
+				return
+			}
+		}
+		attempt = loginAttempt{Until: now.Add(15 * time.Minute)}
 	}
 	attempt.Failures++
 	a.loginAttempts[key] = attempt
+}
+
+// lockNamespaceWrite serializes HTTP mutations of one namespace through a bounded lock table.
+func (a *accessManager) lockNamespaceWrite(namespace string) func() {
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(namespace))
+	lock := &a.namespaceLocks[hash.Sum32()%uint32(len(a.namespaceLocks))]
+	lock.Lock()
+	return lock.Unlock
 }
 
 // hasUsers reports whether bootstrap has already completed.
@@ -314,6 +349,8 @@ func (a *accessManager) requireNoteWriter(carto *client.CartographerClient) gin.
 		}
 		newNamespace := false
 		if c.Request.Method == http.MethodPost {
+			// Hold this namespace through the write and creator grant so another writer sees the result.
+			defer a.lockNamespaceWrite(namespace)()
 			exists, err := a.namespaceExists(carto, namespace)
 			if err != nil {
 				c.AbortWithStatus(http.StatusInternalServerError)
@@ -359,6 +396,8 @@ func (a *accessManager) requireNamespaceDelete() gin.HandlerFunc {
 			c.AbortWithStatus(http.StatusBadRequest)
 			return
 		}
+		// Coordinate deletion with HTTP creation and writes in the same namespace.
+		defer a.lockNamespaceWrite(namespace)()
 		a.store.mu.RLock()
 		owner := a.store.state.Namespaces[namespace].CreatorID
 		a.store.mu.RUnlock()

@@ -169,11 +169,6 @@ func (a *accessManager) loginAccess(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid login payload"})
 		return
 	}
-	attemptKey := loginAttemptKey(c, request.Username)
-	if !a.loginAllowed(attemptKey) {
-		c.JSON(http.StatusTooManyRequests, gin.H{"message": "Too many sign-in attempts. Try again later."})
-		return
-	}
 	a.store.mu.RLock()
 	var user storedUser
 	for _, candidate := range a.store.state.Users {
@@ -183,7 +178,16 @@ func (a *accessManager) loginAccess(c *gin.Context) {
 		}
 	}
 	a.store.mu.RUnlock()
-	if user.ID == "" || !validPassword(user, request.Password, time.Now()) {
+	if user.ID == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"message": "Invalid username or password"})
+		return
+	}
+	attemptKey := loginAttemptKey(c, user.ID)
+	if !a.loginAllowed(attemptKey) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"message": "Too many sign-in attempts. Try again later."})
+		return
+	}
+	if !validPassword(user, request.Password, time.Now()) {
 		a.recordLoginAttempt(attemptKey, false)
 		c.JSON(http.StatusUnauthorized, gin.H{"message": "Invalid username or password"})
 		return
