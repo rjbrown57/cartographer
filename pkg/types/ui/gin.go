@@ -1,6 +1,7 @@
 package ui
 
 import (
+	bolt "go.etcd.io/bbolt"
 	"html/template"
 	"net/http"
 	"os"
@@ -53,6 +54,16 @@ func NewGinServer(carto *client.CartographerClient, o *config.WebConfig, archive
 
 	g := gin.New()
 	auth := newAdminAuthenticator(o)
+	var accessDB *bolt.DB
+	if len(archives) > 0 {
+		if provider, ok := archives[0].(interface{ AccessDB() *bolt.DB }); ok {
+			accessDB = provider.AccessDB()
+		}
+	}
+	access, err := newAccessManager(o, accessDB)
+	if err != nil {
+		log.Fatalf("Unable to load HTTP access state: %s", err)
+	}
 
 	g.Use(gin.LoggerWithConfig(gin.LoggerConfig{
 		Skip: GetSkipper(),
@@ -68,7 +79,7 @@ func NewGinServer(carto *client.CartographerClient, o *config.WebConfig, archive
 
 	// https://github.com/gin-gonic/gin/issues/2809
 	// https://github.com/gin-gonic/gin/blob/master/docs/doc.md#dont-trust-all-proxies
-	err := g.SetTrustedProxies([]string{"127.0.0.1", "192.168.1.2", "10.0.0.0/8"})
+	err = g.SetTrustedProxies([]string{"127.0.0.1", "192.168.1.2", "10.0.0.0/8"})
 	if err != nil {
 		log.Fatalf("%s", err)
 	}
@@ -94,8 +105,17 @@ func NewGinServer(carto *client.CartographerClient, o *config.WebConfig, archive
 	if len(archives) > 0 {
 		archiveService = archives[0]
 	}
-	g.GET("/v1/admin/export", requireAdmin(auth), exportFunc(archiveService))
-	g.POST("/v1/admin/import", requireAdmin(auth), importFunc(archiveService))
+	g.GET("/v1/admin/export", access.requireAccessAdmin(), exportFunc(archiveService))
+	g.POST("/v1/admin/import", access.requireAccessAdmin(), func(c *gin.Context) {
+		access.store.mu.Lock()
+		defer access.store.mu.Unlock()
+		c.Next()
+		if c.Writer.Status() < 400 {
+			if err := access.store.reloadLocked(); err != nil {
+				log.Errorf("Unable to reload access state after import: %v", err)
+			}
+		}
+	}, importFunc(archiveService))
 
 	// Json Endpoints
 	g.GET("/v1/ping", pingFunc(carto))
@@ -103,15 +123,36 @@ func NewGinServer(carto *client.CartographerClient, o *config.WebConfig, archive
 	g.GET("/v1/get/tags", getTagsFunc(carto))
 	g.GET("/v1/get/namespaces", getNamespacesFunc(carto))
 	g.GET("/v1/get/tags/:tag", getByTagsFunc(carto))
-	g.POST("/v1/notes", requireAdmin(auth), postNotesFunc(carto))
-	g.DELETE("/v1/notes", requireAdmin(auth), deleteNotesFunc(carto))
-	g.DELETE("/v1/admin/namespaces/:namespace", requireAdmin(auth), deleteNamespacesFunc(carto))
-	g.GET("/v1/admin/session", getAdminSessionFunc(auth))
-	g.POST("/v1/admin/session", postAdminSessionFunc(auth))
-	g.DELETE("/v1/admin/session", deleteAdminSessionFunc())
+	g.POST("/v1/notes", access.requireNoteWriter(carto), postNotesFunc(carto))
+	g.DELETE("/v1/notes", access.requireNoteWriter(carto), deleteNotesFunc(carto))
+	g.DELETE("/v1/admin/namespaces/:namespace", access.requireNamespaceDelete(), deleteNamespacesFunc(carto))
+	g.GET("/v1/admin/session", access.getAccessSession)
+	g.POST("/v1/admin/session", func(c *gin.Context) {
+		if access.hasUsers() {
+			c.JSON(http.StatusForbidden, gin.H{"message": "Bootstrap token is no longer accepted"})
+			return
+		}
+		postAdminSessionFunc(auth)(c)
+	})
+	g.DELETE("/v1/admin/session", access.logoutAccess)
+	g.GET("/v1/access/session", access.getAccessSession)
+	g.POST("/v1/access/session", access.loginAccess)
+	g.DELETE("/v1/access/session", access.logoutAccess)
+	g.POST("/v1/access/bootstrap", access.bootstrapAccess)
+	g.GET("/v1/access/state", access.getAccessState)
+	g.POST("/v1/access/password", access.requireSignedIn(), access.changeAccessPassword)
+	g.POST("/v1/access/users", access.requireAccessAdmin(), access.createAccessUser)
+	g.PATCH("/v1/access/users/:id", access.requireAccessAdmin(), access.updateAccessUser)
+	g.DELETE("/v1/access/users/:id", access.requireAccessAdmin(), access.deleteAccessUser)
+	g.POST("/v1/access/users/:id/password", access.requireAccessAdmin(), access.resetAccessPassword)
+	g.DELETE("/v1/access/users/:id/keys", access.requireAccessAdmin(), access.revokeAccessUserKeys)
+	g.POST("/v1/access/grants", access.requireAccessAdmin(), access.addAccessGrant)
+	g.DELETE("/v1/access/grants", access.requireAccessAdmin(), access.deleteAccessGrant)
+	g.POST("/v1/access/keys", access.requireSignedIn(), access.issueAccessKey)
+	g.DELETE("/v1/access/keys/:id", access.requireSignedIn(), access.revokeAccessKey)
 	g.GET("/v1/admin/templates", getTemplatesFunc(carto))
-	g.POST("/v1/admin/templates", requireAdmin(auth), postTemplatesFunc(carto))
-	g.DELETE("/v1/admin/templates/:id", requireAdmin(auth), deleteTemplatesFunc(carto))
+	g.POST("/v1/admin/templates", access.requireTemplateWriter(), postTemplatesFunc(carto))
+	g.DELETE("/v1/admin/templates/:id", access.requireTemplateWriter(), deleteTemplatesFunc(carto))
 	g.GET("/v1/about", aboutFunc(o.SiteName))
 
 	// HTML Endpoints
