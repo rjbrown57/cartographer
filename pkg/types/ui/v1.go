@@ -274,7 +274,7 @@ func deleteNamespacesFunc(carto *client.CartographerClient) gin.HandlerFunc {
 			Ids:       ids,
 			Namespace: ns,
 		})
-		if err != nil {
+		if err != nil || len(deleteResp.GetErrors()) != 0 {
 			c.JSON(http.StatusInternalServerError, gin.H{"status": http.StatusInternalServerError, "message": "Unable to delete namespace"})
 			return
 		}
@@ -322,14 +322,14 @@ func getTagsFunc(carto *client.CartographerClient) gin.HandlerFunc {
 
 // GetNamespacesHandler godoc
 // @Summary Get all namespaces
-// @Description Retrieve a list of all active namespaces currently in cache
+// @Description Retrieve a list of all visible namespaces, including empty collections
 // @Tags get
 // @Accept json
 // @Produce json
 // @Success 200 {object} map[string]interface{} "List of namespaces"
 // @Failure 500 {object} map[string]interface{} "Internal Server Error"
 // @Router /v1/get/namespaces [get]
-func getNamespacesFunc(carto *client.CartographerClient) gin.HandlerFunc {
+func getNamespacesFunc(carto *client.CartographerClient, access *accessManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		cr := &proto.CartographerGetRequest{
 			Request: &proto.CartographerRequest{},
@@ -341,7 +341,14 @@ func getNamespacesFunc(carto *client.CartographerClient) gin.HandlerFunc {
 			c.JSON(http.StatusInternalServerError, gin.H{"status": http.StatusInternalServerError, "message": "Internal Server Error"})
 			return
 		}
-		pr.Response.Msg = filterReservedNamespaces(pr.GetResponse().GetMsg())
+		actor := currentActor(c)
+		visible := make([]string, 0)
+		for _, ns := range filterReservedNamespaces(pr.GetResponse().GetMsg()) {
+			if access.canRead(actor, ns) {
+				visible = append(visible, ns)
+			}
+		}
+		pr.Response.Msg = visible
 
 		c.JSON(http.StatusOK, pr)
 	}
@@ -372,10 +379,15 @@ func filterReservedNamespaces(namespaces []string) []string {
 // @Router /v1/get/tags/{tag} [get]
 func getByTagsFunc(carto *client.CartographerClient) gin.HandlerFunc {
 	return func(c *gin.Context) {
-
+		ns, err := proto.GetNamespace(c.Query("namespace"))
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid namespace"})
+			return
+		}
 		cr := &proto.CartographerGetRequest{
 			Request: &proto.CartographerRequest{
-				Tags: make([]*proto.Tag, 0),
+				Namespace: ns,
+				Tags:      make([]*proto.Tag, 0),
 			},
 			Type: proto.RequestType_REQUEST_TYPE_DATA,
 		}

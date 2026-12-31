@@ -10,11 +10,13 @@ import { GetCurrentNamespace, SetCurrentNamespace } from './navigation.js';
 import { DiagramIndicator } from './DiagramIndicator.js';
 import { GetDiagramScene } from './diagram.js';
 import { JoyShell } from './JoyShell.js';
+import { ReadGate } from './ReadGate.js';
 
 // MobileApp provides the distinct phone feed through React.
 export function MobileApp(): React.JSX.Element {
   const [namespace, setNamespace] = useState(GetCurrentNamespace);
   const [namespaces, setNamespaces] = useState<string[]>([]);
+  const [namespacesReady, setNamespacesReady] = useState(false);
   const [notes, setNotes] = useState<NoteData[]>([]);
   const [search, setSearch] = useState(new URLSearchParams(location.search).getAll('term').join(' '));
   const [filters, setFilters] = useState(() => new URLSearchParams(location.search));
@@ -30,20 +32,28 @@ export function MobileApp(): React.JSX.Element {
       localStorage.setItem('cartographer_view_preference', 'mobile');
       const url = new URL(location.href); url.searchParams.delete('view'); history.replaceState(null, '', url);
     }
-    void GetNamespaces().then(setNamespaces).catch(() => setError('Unable to load namespaces.'));
+    let active = true;
+    void GetNamespaces().then(values => { if (active) { setNamespaces(values); setNamespace(current => values.includes(current) ? current : values[0] || ""); setNamespacesReady(true); } }).catch(() => { if (active) { setError('Unable to load namespaces.'); setLoading(false); } });
     void GetAdminSession().then(value => setAdmin(value.admin)).catch(() => setAdmin(false));
     const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setSheet(false); };
     const onHistory = () => { const next = new URLSearchParams(location.search); setNamespace(next.get('namespace') || GetCurrentNamespace()); setSearch(next.getAll('term').join(' ')); setFilters(next); };
     document.addEventListener('keydown', onKey); window.addEventListener('popstate', onHistory);
-    return () => { document.removeEventListener('keydown', onKey); window.removeEventListener('popstate', onHistory); };
+    return () => { active = false; document.removeEventListener('keydown', onKey); window.removeEventListener('popstate', onHistory); };
   }, []);
 
   useEffect(() => {
     let active = true;
+    if (!namespacesReady) return;
+    if (!namespace || !namespaces.includes(namespace)) {
+      setNotes([]); setLoading(false);
+      if (namespaces.length) setNamespace(namespaces[0]);
+      return;
+    }
+    setNotes([]);
     setLoading(true); setError(''); SetCurrentNamespace(namespace);
-    void GetNotes(namespace, filters).then(value => { if (active) { setNotes(value); setLoading(false); } }).catch(() => { if (active) { setError('Unable to load notes.'); setLoading(false); } });
+    void GetNotes(namespace, filters).then(value => { if (active) { setNotes(value); setLoading(false); } }).catch(() => { if (active) { setNotes([]); setError('Unable to load notes. Check your namespace access.'); setLoading(false); } });
     return () => { active = false; };
-  }, [namespace, filters]);
+  }, [namespace, filters, namespacesReady, namespaces]);
 
   const selectedTags = filters.getAll('tag');
   const visible = useMemo(() => SortNotes(notes.filter(note => MatchesMobileSearch(note, search)), sort, filters.has('term')), [notes, search, sort, filters]);
@@ -87,12 +97,12 @@ export function MobileApp(): React.JSX.Element {
     <Sheet component="header" className="joy-mobile-header" sx={{ bgcolor: '#111827', color: '#fff', px: 1.5, pt: 1.5, pb: 0.5 }}>
       <Stack direction="row" alignItems="center" spacing={1}><Typography component="a" href="/mobile" level="title-lg" sx={{ color: '#fff', fontFamily: 'display', textDecoration: 'none', flex: 1 }}><i className="bi bi-compass" /> {siteName}</Typography><IconButton variant="soft" color="neutral" aria-label="Open filters" aria-expanded={sheet} onClick={() => setSheet(true)}><i className="bi bi-sliders2" /></IconButton></Stack>
       <Box component="form" role="search" onSubmit={SubmitSearch} sx={{ mt: 1 }}><Input type="search" value={search} onChange={event => setSearch(event.target.value)} placeholder="Find a note" aria-label="Find a note" startDecorator={<i className="bi bi-search" />} endDecorator={search && <IconButton size="sm" variant="plain" aria-label="Clear search" onClick={ClearSearch}><i className="bi bi-x-circle" /></IconButton>} sx={{ bgcolor: 'background.surface' }} /></Box>
-      <Tabs value={namespace} onChange={(_, value) => { if (typeof value === 'string') SelectNamespace(value); }} sx={{ bgcolor: 'transparent', mt: 1 }}><TabList disableUnderline sx={{ overflowX: 'auto', gap: 0.25, borderBottom: '1px solid #475569' }}>{[...new Set([...namespaces, namespace])].sort().map(value => <Tab key={value} value={value} sx={{ flex: '0 0 auto', color: value === namespace ? '#fff' : '#cbd5e1', borderBottom: value === namespace ? '3px solid #67d6ff' : '3px solid transparent', borderRadius: '6px 6px 0 0', fontWeight: value === namespace ? 700 : 500 }}>{value}</Tab>)}</TabList></Tabs>
+      <Tabs value={namespace} onChange={(_, value) => { if (typeof value === 'string') SelectNamespace(value); }} sx={{ bgcolor: 'transparent', mt: 1 }}><TabList disableUnderline sx={{ overflowX: 'auto', gap: 0.25, borderBottom: '1px solid #475569' }}>{[...namespaces].sort().map(value => <Tab key={value} value={value} sx={{ flex: '0 0 auto', color: value === namespace ? '#fff' : '#cbd5e1', borderBottom: value === namespace ? '3px solid #67d6ff' : '3px solid transparent', borderRadius: '6px 6px 0 0', fontWeight: value === namespace ? 700 : 500 }}>{value}</Tab>)}</TabList></Tabs>
     </Sheet>
     <Box component="main" sx={{ maxWidth: 760, mx: 'auto', px: 1.5, py: 2, pb: 10 }}>
       <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 1.5 }}><Box sx={{ flex: 1 }}><Typography level="title-md">{loading ? 'Loading notes…' : `${visible.length} notes`}</Typography><Typography level="body-xs">in {namespace}</Typography></Box><Button size="sm" variant="outlined" color="neutral" startDecorator={<i className="bi bi-funnel" />} onClick={() => setSheet(true)}>Filter</Button></Stack>
       {(selectedTags.length > 0 || filters.has('term')) && <Stack direction="row" spacing={0.5} sx={{ overflowX: 'auto', mb: 1.5 }}>{[...selectedTags.map(value => ({ kind: 'tag', value })), ...filters.getAll('term').map(value => ({ kind: 'term', value }))].map(({ kind, value }) => <Button key={`${kind}:${value}`} size="sm" variant="soft" sx={{ borderRadius: 'sm', flex: '0 0 auto' }} onClick={() => { if (kind === 'tag') ToggleTag(value); else { const next = new URLSearchParams(filters); const values = next.getAll('term').filter(item => item !== value); next.delete('term'); values.forEach(item => next.append('term', item)); setSearch(values.join(' ')); UpdateURL(next); } }}>{value} <i className="bi bi-x" /></Button>)}</Stack>}
-      <Stack component="section" aria-label="Notes" aria-busy={loading} spacing={1.25}>{error && <Alert color="danger">{error}</Alert>}{!loading && !error && visible.length === 0 && <Sheet variant="outlined" sx={{ p: 3, textAlign: 'center', borderRadius: 'md' }}><Typography level="title-md">No notes found</Typography><Typography level="body-sm">Try another search, tag, or namespace.</Typography></Sheet>}
+      <Stack component="section" aria-label="Notes" aria-busy={loading} spacing={1.25}>{error && <Alert color="danger">{error}</Alert>}{!loading && !error && visible.length === 0 && <Sheet variant="outlined" sx={{ p: 3, textAlign: 'center', borderRadius: 'md' }}><Typography level="title-md">{namespacesReady && !namespaces.length ? "No accessible namespaces" : "No notes found"}</Typography><Typography level="body-sm">{namespacesReady && !namespaces.length ? "Ask an administrator for namespace access." : "Try another search, tag, or namespace."}</Typography></Sheet>}
         {visible.map(note => { const type = GetMobileNoteType(note); const stamp = FormatMobileTimestamp(note.updated_at || note.created_at); const accent = accentByType[type.label] || '#6558d9'; const scene = GetDiagramScene(note); return <Card key={note.id} component="article" variant="outlined" tabIndex={0} role="link" aria-label={`Open ${note.title}`} onClick={() => location.assign(NotePath(note))} onKeyDown={event => { if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) location.assign(NotePath(note)); }} sx={{ cursor: 'pointer', borderLeft: `4px solid ${accent}`, boxShadow: 'sm', '&:hover': { boxShadow: 'md' } }}>
           <Stack direction="row" spacing={0.75} alignItems="center"><Chip size="sm" variant="soft" sx={{ borderRadius: 'sm', bgcolor: `${accent}20`, color: accent }}><i className={type.icon} /> {type.label}</Chip>{stamp && <Typography level="body-xs" sx={{ ml: 'auto !important' }}>{stamp}</Typography>}{note.source && <Typography level="body-xs">{note.source}</Typography>}</Stack>
           <Typography level="title-lg" sx={{ overflowWrap: 'anywhere' }}>{note.title || note.url || note.id}</Typography>
@@ -112,7 +122,7 @@ export function MobileApp(): React.JSX.Element {
 // MountMobileApp mounts the separate React phone experience.
 export function MountMobileApp(): void {
   const root = document.getElementById('react-mobile-root');
-  if (root) createRoot(root).render(<MobileApp />);
+  if (root) createRoot(root).render(<ReadGate showSignOut><MobileApp /></ReadGate>);
 }
 
 MountMobileApp();

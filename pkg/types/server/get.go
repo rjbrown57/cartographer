@@ -94,7 +94,11 @@ func (c *CartographerServer) Get(_ context.Context, in *proto.CartographerGetReq
 		c.mu.RLock()
 		r.Response.Msg = c.nsCache.GetNamespaces()
 		c.mu.RUnlock()
+		if c.authorizer != nil {
+			r.Response.Msg = append(r.Response.Msg, c.authorizer.KnownNamespaces()...)
+		}
 		slices.Sort(r.Response.Msg)
+		r.Response.Msg = slices.Compact(r.Response.Msg)
 
 	case proto.RequestType_REQUEST_TYPE_UNSPECIFIED:
 		log.Infof("unknown RequestType")

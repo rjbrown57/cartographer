@@ -80,3 +80,34 @@ func TestUnsubscribe(t *testing.T) {
 	}
 	notifier.mu.RUnlock()
 }
+
+// Repeated writes coalesce for slow streams and closing one stream cannot
+// unregister another, even after earlier subscriptions have left.
+func TestCoalescedNotificationsAndUniqueIDs(t *testing.T) {
+	n := NewNotifier()
+	first := n.Subscribe()
+	second := n.Subscribe()
+	n.Remove(first.Id)
+	third := n.Subscribe()
+	if second.Id == third.Id {
+		t.Fatal("subscriber IDs reused")
+	}
+	done := make(chan struct{})
+	go func() {
+		n.Publish("first")
+		n.Publish("second")
+		n.Remove(second.Id)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("slow stream blocked publication or removal")
+	}
+	select {
+	case <-third.Channel:
+	case <-time.After(time.Second):
+		t.Fatal("remaining stream not notified")
+	}
+	n.Remove(third.Id)
+}

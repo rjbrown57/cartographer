@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash/fnv"
 	"slices"
 	"strings"
 	"sync"
@@ -36,7 +37,7 @@ type accessGrant struct {
 	OwnerType string `json:"ownerType"`
 	OwnerID   string `json:"ownerId"`
 	Namespace string `json:"namespace"`
-	Regex     bool   `json:"regex,omitempty"`
+	Role      string `json:"role,omitempty"` // empty is a legacy writer grant
 }
 
 type accessKey struct {
@@ -97,9 +98,19 @@ type accessState struct {
 }
 
 type accessStore struct {
-	mu    sync.RWMutex
-	db    *bolt.DB
-	state accessState
+	mu             sync.RWMutex
+	db             *bolt.DB
+	state          accessState
+	namespaceLocks [64]sync.Mutex
+}
+
+// lockNamespaceWrite serializes per-namespace writes across both transports.
+func (s *accessStore) lockNamespaceWrite(namespace string) func() {
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(namespace))
+	lock := &s.namespaceLocks[hash.Sum32()%uint32(len(s.namespaceLocks))]
+	lock.Lock()
+	return lock.Unlock
 }
 
 var accessBucket = []byte("http_access")
@@ -135,22 +146,32 @@ func (s *accessStore) reloadLocked() error {
 		return nil
 	}
 	var data []byte
+	var namespaces []string
 	err := s.db.View(func(tx *bolt.Tx) error {
 		if bucket := tx.Bucket(accessBucket); bucket != nil {
 			data = append([]byte(nil), bucket.Get(accessStateKey)...)
+		}
+		if bucket := tx.Bucket([]byte("data_store")); bucket != nil {
+			if err := bucket.ForEach(func(key, value []byte) error {
+				if value == nil {
+					namespaces = append(namespaces, string(key))
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	if len(data) == 0 {
-		s.state = newAccessState()
-		return nil
-	}
-	var next accessState
-	if err := json.Unmarshal(data, &next); err != nil {
-		return err
+	next := newAccessState()
+	if len(data) > 0 {
+		next = accessState{}
+		if err := json.Unmarshal(data, &next); err != nil {
+			return err
+		}
 	}
 	if next.Users == nil || next.Keys == nil || next.Sessions == nil || next.Namespaces == nil {
 		return errors.New("access state has missing maps")
@@ -164,8 +185,31 @@ func (s *accessStore) reloadLocked() error {
 	if next.Audit == nil {
 		next.Audit = []accessAuditEvent{}
 	}
+	if registerDataNamespaces(&next, namespaces) {
+		if err := s.persist(next); err != nil {
+			return err
+		}
+	}
 	s.state = next
 	return nil
+}
+
+// persist commits a snapshot while the caller holds the store mutex.
+func (s *accessStore) persist(next accessState) error {
+	if s.db == nil {
+		return nil
+	}
+	data, err := json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists(accessBucket)
+		if err != nil {
+			return err
+		}
+		return bucket.Put(accessStateKey, data)
+	})
 }
 
 // mutateAccessState commits one complete snapshot before exposing a change to readers.
@@ -183,20 +227,8 @@ func (s *accessStore) mutateAccessState(change func(*accessState) error) error {
 	if err := change(&next); err != nil {
 		return err
 	}
-	if s.db != nil {
-		data, err = json.Marshal(next)
-		if err != nil {
-			return err
-		}
-		if err := s.db.Update(func(tx *bolt.Tx) error {
-			bucket, err := tx.CreateBucketIfNotExists(accessBucket)
-			if err != nil {
-				return err
-			}
-			return bucket.Put(accessStateKey, data)
-		}); err != nil {
-			return err
-		}
+	if err := s.persist(next); err != nil {
+		return err
 	}
 	s.state = next
 	return nil

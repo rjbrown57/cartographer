@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -17,8 +18,6 @@ var (
 	username       string
 	password       string
 	credentialName string
-	grantNamespace string
-	grantRegex     bool
 )
 
 // AccessCmd manages persisted HTTP access resources.
@@ -72,15 +71,45 @@ var serviceKeyIssueCmd = &cobra.Command{
 	},
 }
 
-var serviceGrantCmd = &cobra.Command{
-	Use: "grant [service-id]", Args: cobra.ExactArgs(1), Short: "grant a service namespace access",
-	RunE: func(cmd *cobra.Command, args []string) error {
-		response, err := accessRequest(http.MethodPost, "/v1/access/grants", map[string]any{"ownerType": "service", "ownerId": args[0], "namespace": grantNamespace, "regex": grantRegex})
-		if err != nil {
-			return err
-		}
-		return printJSON(response)
-	},
+// grantCommand manages the explicit namespace reader or writer grants as the UI.
+func grantCommand(ownerType string, revoke bool) *cobra.Command {
+	var namespace, role string
+	name := "grant"
+	if revoke {
+		name = "revoke"
+	}
+	command := &cobra.Command{Use: name + " [" + ownerType + "-id]", Args: cobra.ExactArgs(1), Short: name + " namespace reader or writer access",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if role != "reader" && role != "writer" {
+				return fmt.Errorf("role must be reader or writer")
+			}
+			ownerID := "anonymous"
+			if ownerType != "anonymous" {
+				ownerID = args[0]
+			}
+			var result []byte
+			var err error
+			if revoke {
+				params := url.Values{"ownerType": {ownerType}, "ownerId": {ownerID}, "namespace": {namespace}, "role": {role}}
+				result, err = accessRequest(http.MethodDelete, "/v1/access/grants?"+params.Encode(), nil)
+			} else {
+				result, err = accessRequest(http.MethodPost, "/v1/access/grants", map[string]any{"ownerType": ownerType, "ownerId": ownerID, "namespace": namespace, "role": role})
+			}
+			if err != nil {
+				return err
+			}
+			return printJSON(result)
+		}}
+	command.Flags().StringVar(&namespace, "namespace", "", "namespace name")
+	if ownerType == "anonymous" {
+		command.Use = name
+		command.Args = cobra.NoArgs
+		role = "reader"
+	} else {
+		command.Flags().StringVar(&role, "role", "writer", "reader or writer (writer includes read access)")
+	}
+	_ = command.MarkFlagRequired("namespace")
+	return command
 }
 
 // accessRequest logs into the HTTP access API and performs one request.
@@ -188,6 +217,26 @@ func printJSON(body []byte) error {
 	return nil
 }
 
+var namespaceCmd = &cobra.Command{Use: "namespace", Short: "manage known namespaces"}
+var namespaceCreateCmd = &cobra.Command{Use: "create [name]", Args: cobra.ExactArgs(1), Short: "provision an empty namespace",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		response, err := accessRequest(http.MethodPost, "/v1/admin/namespaces", map[string]string{"namespace": args[0]})
+		if err != nil {
+			return err
+		}
+		return printJSON(response)
+	},
+}
+var namespaceListCmd = &cobra.Command{Use: "list", Args: cobra.NoArgs, Short: "list known namespaces",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		response, err := accessRequest(http.MethodGet, "/v1/get/namespaces", nil)
+		if err != nil {
+			return err
+		}
+		return printJSON(response)
+	},
+}
+
 func init() {
 	AccessCmd.PersistentFlags().StringVar(&webURL, "web-url", "http://127.0.0.1:8081", "Cartographer HTTP URL")
 	AccessCmd.PersistentFlags().StringVar(&username, "username", "", "administrator username")
@@ -196,8 +245,11 @@ func init() {
 	serviceKeyCmd.PersistentFlags().StringVar(&credentialName, "name", "cli", "credential name")
 	serviceKeyCmd.AddCommand(serviceKeyIssueCmd)
 	serviceCmd.AddCommand(serviceKeyCmd)
-	serviceGrantCmd.Flags().StringVar(&grantNamespace, "namespace", "", "namespace or regular expression")
-	serviceGrantCmd.Flags().BoolVar(&grantRegex, "regex", false, "treat namespace as a regular expression")
-	serviceCmd.AddCommand(serviceGrantCmd)
-	AccessCmd.AddCommand(serviceCmd)
+	serviceCmd.AddCommand(grantCommand("service", false), grantCommand("service", true))
+	userCmd := &cobra.Command{Use: "user", Short: "manage user namespace grants"}
+	userCmd.AddCommand(grantCommand("user", false), grantCommand("user", true))
+	anonymousCmd := &cobra.Command{Use: "anonymous", Short: "manage public namespace reader grants"}
+	anonymousCmd.AddCommand(grantCommand("anonymous", false), grantCommand("anonymous", true))
+	namespaceCmd.AddCommand(namespaceCreateCmd, namespaceListCmd)
+	AccessCmd.AddCommand(serviceCmd, userCmd, anonymousCmd, namespaceCmd)
 }

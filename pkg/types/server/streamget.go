@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"time"
 
 	"google.golang.org/grpc"
 
@@ -26,6 +27,8 @@ func (c *CartographerServer) StreamGet(in *proto.CartographerStreamGetRequest, s
 		return errors.New("invalid namespace supplied")
 	}
 
+	notifier := c.Notifier.Subscribe()
+	defer c.Notifier.Remove(notifier.Id)
 	s := proto.CartographerStreamGetResponse{
 		Response: proto.NewCartographerResponse(),
 	}
@@ -37,13 +40,22 @@ func (c *CartographerServer) StreamGet(in *proto.CartographerStreamGetRequest, s
 		return err
 	}
 
-	notifier := c.Notifier.Subscribe()
-
-	// this will unregister if the context is cancelled
-	go c.Notifier.Unsubscribe(stream.Context(), notifier.Id)
-
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
 	for {
-		<-notifier.Channel
+		select {
+		case <-stream.Context().Done():
+			return stream.Context().Err()
+		case <-ticker.C:
+			if err := checkStreamRead(stream.Context()); err != nil {
+				return err
+			}
+			continue
+		case _, ok := <-notifier.Channel:
+			if !ok {
+				return nil
+			}
+		}
 
 		// Rebuild the response snapshot each tick to avoid duplicating notes.
 		s.Response.Notes = c.getStreamNotes(ns)

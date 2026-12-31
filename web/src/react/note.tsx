@@ -13,6 +13,7 @@ import { EmptyAdminSession, GetAdminSession, GetNamespaceWritePermission, GetNam
 import { DiagramCanvas } from './DiagramCanvas.js';
 import { DiagramData, DiagramSize, GetDiagramScene, MaxDiagramBytes, type DiagramScene } from './diagram.js';
 import { JoyShell } from './JoyShell.js';
+import { ReadGate } from './ReadGate.js';
 
 type Mode = 'read' | 'create' | 'edit';
 type EditorMode = 'write' | 'split' | 'preview';
@@ -62,13 +63,17 @@ export function NoteApp(): React.JSX.Element {
   const markdownExtensions = useMemo(() => [markdown(), EditorView.lineWrapping, autocompletion({ override: [linkSearch.source] })], [linkSearch]);
   const dirty = JSON.stringify(draft) !== baseline || diagramDirty;
   const namespaceWritable = namespacePermission?.namespace === namespace && namespacePermission.session === session && namespacePermission.canWrite;
-  const canWrite = namespaceWritable || mode === 'create' && Boolean(session.user);
+  const canWrite = namespaceWritable || mode === 'create' && (session.admin || session.writerNamespaces.length > 0);
 
   useEffect(() => {
     let active = true;
-    void GetAdminSession().then(value => { if (active) { setSession(value); setConfigured(value.configured); } });
+    void GetAdminSession().then(value => {
+      if (active) {
+        setSession(value); setConfigured(value.configured);
+        if (value.user || value.readAuthRequired === false) void RequestJSON<{ templates: Template[] }>('/v1/admin/templates').then(result => { if (active) setTemplates(result.templates || []); }).catch(() => {});
+      }
+    });
     void GetNamespaces().then(value => { if (active) setNamespaces(value); }).catch(() => {});
-    void RequestJSON<{ templates: Template[] }>('/v1/admin/templates').then(value => { if (active) setTemplates(value.templates || []); }).catch(() => {});
     if (initialMode === 'create') return () => { active = false; };
     const id = params.get('id');
     if (!id) { setStatus('Missing note id.'); setLoading(false); return () => { active = false; }; }
@@ -83,7 +88,7 @@ export function NoteApp(): React.JSX.Element {
       }
       else setStatus('Note not found.');
       setLoading(false);
-    }).catch(() => { if (active) { setStatus('Unable to load note.'); setLoading(false); } });
+    }).catch(() => { if (active) { setNote(null); setStatus('Unable to load note. Check your namespace access.'); setLoading(false); } });
     return () => { active = false; };
   }, []);
 
@@ -182,6 +187,7 @@ export function NoteApp(): React.JSX.Element {
     const parsed = diagram ? null : ParseDataValue(draft.data);
     if (!draft.title.trim() || (!diagram && !draft.body.trim())) { setStatus(diagram ? 'Title is required.' : 'Title and Markdown body are required.'); return; }
     if (!IsValidNamespace(draft.namespace)) { setStatus('Use a valid lowercase namespace.'); return; }
+    if (!session.admin && !session.writerNamespaces.includes(draft.namespace)) { setStatus('Select a namespace with Writer access.'); return; }
     if (parsed?.error) { setStatus(parsed.error); return; }
     const data = diagram ? DiagramData(sceneRef.current) : parsed?.value || undefined;
     if (diagram && DiagramSize(data as Record<string, unknown>) > MaxDiagramBytes) { setStatus('Diagram exceeds the 2 MiB limit. Remove some images or elements.'); return; }
@@ -191,8 +197,7 @@ export function NoteApp(): React.JSX.Element {
     try {
       await RequestJSON('/v1/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       const saved: NoteData = { ...payload, id };
-      // Creation may have granted this user access to the namespace without
-      // changing its name. Resolve that grant before leaving create mode.
+      // Refresh permission before leaving create mode.
       ++permissionSequence.current;
       const [updatedSession, writable] = await Promise.all([
         GetAdminSession().catch(() => session),
@@ -244,7 +249,7 @@ export function NoteApp(): React.JSX.Element {
     {!loading && mayEdit && <Box component="form" ref={formRef} id="react-note-form" className="joy-note-editor" onSubmit={event => void SaveNote(event)}>
       {detailsOpen && <Sheet component="aside" id="react-note-details" className="joy-note-details"><Stack direction="row" alignItems="center" sx={{ mb: 1 }}><Typography level="h2" sx={{ flex: 1 }}>Note details</Typography><IconButton variant="plain" aria-label="Close details" onClick={() => setDetailsOpen(false)}><i className="bi bi-x-lg" /></IconButton></Stack><Typography level="body-sm" sx={{ mb: 2 }}>{stats.words} words · {stats.readingTime}</Typography><Divider sx={{ mb: 2 }} /><Typography level="title-md">Outline</Typography><Stack sx={{ mb: 2 }}>{outline.length ? outline.map(item => <Button key={item.line} variant="plain" color="neutral" size="sm" sx={{ justifyContent: 'start', pl: item.level }} onClick={() => GoToHeading(item.line)}>{item.title}</Button>) : <Typography level="body-sm">Add Markdown headings to build an outline.</Typography>}</Stack>
       <Stack spacing={2}>
-        <FormControl><FormLabel>Namespace</FormLabel><Autocomplete freeSolo options={namespaces} inputValue={draft.namespace} onInputChange={(_, value) => ChangeDraft('namespace', value)} disabled={Boolean(note)} /></FormControl>
+        <FormControl><FormLabel>Namespace</FormLabel><Autocomplete freeSolo={session.admin} options={session.admin ? namespaces : session.writerNamespaces} inputValue={draft.namespace} onInputChange={(_, value) => ChangeDraft('namespace', value)} onChange={(_, value) => { if (typeof value === 'string') ChangeDraft('namespace', value); }} disabled={Boolean(note)} /></FormControl>
         <FormControl><FormLabel>Template</FormLabel><Select<string> value={null} placeholder="Choose a template…" onChange={(_, value) => { if (value) ApplyTemplate(value); }}>{templates.map(value => <Option key={value.id} value={value.id}>{value.name}</Option>)}</Select></FormControl>
         <FormControl><FormLabel>URL</FormLabel><Input type="url" value={draft.url} onChange={event => ChangeDraft('url', event.target.value)} /></FormControl>
         <FormControl><FormLabel>Tags</FormLabel><Input value={draft.tags} onChange={event => ChangeDraft('tags', event.target.value)} placeholder="Comma separated" /></FormControl>
@@ -274,7 +279,7 @@ export function NoteApp(): React.JSX.Element {
 // MountNoteApp mounts the standalone React note entry.
 export function MountNoteApp(): void {
   const root = document.getElementById('react-note-root');
-  if (root) createRoot(root).render(<NoteApp />);
+  if (root) createRoot(root).render(<ReadGate showSignOut><NoteApp /></ReadGate>);
 }
 
 MountNoteApp();

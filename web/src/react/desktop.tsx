@@ -12,6 +12,7 @@ import { AdminPanel } from './AdminPanel.js';
 import { DiagramIndicator } from './DiagramIndicator.js';
 import { GetDiagramScene } from './diagram.js';
 import { JoyShell } from './JoyShell.js';
+import { ReadGate } from './ReadGate.js';
 
 const cardStyleKey = 'cartographer_card_style';
 const topTagsKey = 'cartographer_top_tags_collapsed';
@@ -92,6 +93,7 @@ function NoteCard({ note, namespace, admin, condensed, onOpen, onDelete, onTag }
 export function DesktopApp(): React.JSX.Element {
   const [namespace, setNamespace] = useState(GetCurrentNamespace);
   const [namespaces, setNamespaces] = useState<string[]>([]);
+  const [namespacesReady, setNamespacesReady] = useState(false);
   const [notes, setNotes] = useState<NoteData[]>([]);
   const [search, setSearch] = useState(new URLSearchParams(location.search).getAll('term').join(' '));
   const [submittedSearch, setSubmittedSearch] = useState(new URLSearchParams(location.search).getAll('term').join(' '));
@@ -126,7 +128,8 @@ export function DesktopApp(): React.JSX.Element {
   }, [namespaces]);
 
   useEffect(() => {
-    void GetNamespaces().then(setNamespaces).catch(() => setError('Unable to load namespaces.'));
+    let active = true;
+    void GetNamespaces().then(values => { if (active) { setNamespaces(values); setNamespace(current => values.includes(current) ? current : values[0] || ""); setNamespacesReady(true); } }).catch(() => { if (active) { setError('Unable to load namespaces.'); setLoading(false); } });
     void GetAdminSession().then(setSession).catch(() => setSession(EmptyAdminSession));
     const onKey = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); document.getElementById('react-search')?.focus(); }
@@ -140,18 +143,26 @@ export function DesktopApp(): React.JSX.Element {
       setSearch(terms); setSubmittedSearch(terms); setTag(params.get('tag'));
     };
     window.addEventListener('popstate', onHistory);
-    return () => { document.removeEventListener('keydown', onKey); window.removeEventListener('popstate', onHistory); };
+    return () => { active = false; document.removeEventListener('keydown', onKey); window.removeEventListener('popstate', onHistory); };
   }, []);
 
   // The settings panel replaces the session after login, logout, and access changes.
   useEffect(() => {
     let active = true;
     setNamespaceWritable(false);
+    if (!namespace) return;
     void GetNamespaceWritePermission(namespace).then(value => { if (active) setNamespaceWritable(value); }).catch(() => { if (active) setNamespaceWritable(false); });
     return () => { active = false; };
   }, [namespace, session]);
 
   useEffect(() => {
+    if (!namespacesReady) return;
+    if (!namespace || !namespaces.includes(namespace)) {
+      setNotes([]); setOpen(null); setLoading(false);
+      if (namespaces.length) setNamespace(namespaces[0]);
+      return;
+    }
+    setNotes([]); setOpen(null);
     SetCurrentNamespace(namespace);
     const url = new URL(location.href);
     url.searchParams.set('namespace', namespace);
@@ -168,9 +179,9 @@ export function DesktopApp(): React.JSX.Element {
     void GetNotes(namespace, filters).then(data => {
       if (!active) return;
       setNotes(data); setCacheEntry(path, { notes: data }); setLoading(false);
-    }).catch(() => { if (active) { setError('Unable to load notes.'); setLoading(false); } });
+    }).catch(() => { if (active) { setNotes([]); setOpen(null); setError('Unable to load notes. Check your namespace access.'); setLoading(false); } });
     return () => { active = false; };
-  }, [namespace, submittedSearch, tag, reloadKey]);
+  }, [namespace, submittedSearch, tag, reloadKey, namespacesReady, namespaces]);
 
   const tags = useMemo(() => {
     const counts = new Map<string, number>();
@@ -225,7 +236,7 @@ export function DesktopApp(): React.JSX.Element {
         <Stack direction="row" spacing={1} alignItems="center">
           {canWrite && <Tooltip title="Add note"><IconButton component="a" href={`/note?mode=create&namespace=${encodeURIComponent(namespace)}`} variant="outlined" className="joy-header-action" aria-label="Add note"><i className="bi bi-plus-lg" /></IconButton></Tooltip>}
           <AdminPanel notes={notes} noteCount={visible.length} cardStyle={style} onCardStyleChange={value => { setStyle(value); localStorage.setItem(cardStyleKey, value); }} onSortChange={setSort} onSessionChange={setSession} onNamespaceChange={() => {
-            void GetNamespaces().then(values => { setNamespaces(values); if (!values.includes(namespace)) setNamespace('default'); });
+            void GetNamespaces().then(values => { setNamespaces(values); if (!values.includes(namespace)) setNamespace(values[0] || ""); });
             setReloadKey(value => value + 1);
           }} onColorChange={() => setColorVersion(value => value + 1)} />
           <Tooltip title="Swagger Docs"><IconButton component="a" href="/docs/index.html" target="_blank" rel="noopener noreferrer" variant="outlined" className="joy-header-action" aria-label="Swagger Docs"><i className="bi bi-braces-asterisk" /></IconButton></Tooltip>
@@ -236,7 +247,7 @@ export function DesktopApp(): React.JSX.Element {
         <Box ref={namespaceTabsRef} sx={{ flex: 1, minWidth: 0 }}>
           <Tabs value={namespace} onChange={(_, value) => { if (typeof value === 'string') ChangeNamespace(value); }} sx={{ bgcolor: 'transparent' }}>
             <TabList disableUnderline sx={{ overflowX: 'auto', gap: 0, bgcolor: 'transparent', borderBottom: '1px solid rgba(148, 163, 184, 0.26)' }}>
-              {[...new Set([...namespaces.slice(0, 16), namespace])].map(value => {
+              {[...new Set([...namespaces.slice(0, 16), ...(namespaces.includes(namespace) ? [namespace] : [])])].map(value => {
                 const color = GetColor('namespace', value);
                 return <Tab key={value} value={value} variant="plain" disableIndicator
                   className="joy-namespace-tab" sx={color ? { '--namespace-color': color } : undefined}>
@@ -246,9 +257,9 @@ export function DesktopApp(): React.JSX.Element {
             </TabList>
           </Tabs>
         </Box>
-        {(namespaces.length > 16 || namespaceOverflow) && <Stack direction="row" spacing={0.5} sx={{ minWidth: { md: 230 } }}>
+        {(namespaces.length > 16 || namespaceOverflow || namespacesReady && !namespaces.length) && <Stack direction="row" spacing={0.5} sx={{ minWidth: { md: 230 } }}>
           <Autocomplete freeSolo size="sm" options={namespaces} inputValue={finder} onInputChange={(_, value) => setFinder(value)} onChange={(_, value) => { if (typeof value === 'string' && namespaces.includes(value)) { ChangeNamespace(value); setFinder(''); } }} placeholder="Find namespace" sx={{ flex: 1 }} />
-          {session.user && finder && !namespaces.includes(finder) && namespacePattern.test(finder) && <Button component="a" href={`/note?mode=create&namespace=${encodeURIComponent(finder)}`} size="sm">Create</Button>}
+          {session.admin && finder && !namespaces.includes(finder) && namespacePattern.test(finder) && <Button component="a" href={`/note?mode=create&namespace=${encodeURIComponent(finder)}`} size="sm">Create</Button>}
         </Stack>}
       </Stack>
       <Stack direction="row" alignItems="flex-start" spacing={0.75} sx={{ px: { xs: 2, md: 3 }, py: 1.25 }}>
@@ -261,7 +272,7 @@ export function DesktopApp(): React.JSX.Element {
     </Sheet>
     <Box component="main" sx={{ px: { xs: 2, md: 3 }, py: 3 }}>
       {error && <Alert color="danger" sx={{ mb: 2 }}>{error}</Alert>}
-      {!loading && visible.length === 0 && <Typography sx={{ py: 4, textAlign: 'center', color: 'text.secondary' }}>No notes found.</Typography>}
+      {!loading && visible.length === 0 && <Typography sx={{ py: 4, textAlign: 'center', color: 'text.secondary' }}>{namespacesReady && !namespaces.length ? "No accessible namespaces. Ask an administrator for access or create a namespace." : "No notes found."}</Typography>}
       <Box className="joy-card-grid">{visible.slice(0, visibleLimit).map(note => <NoteCard key={note.id} note={note} namespace={namespace} admin={canWrite} condensed={style === 'condensed'} onOpen={setOpen} onDelete={value => void DeleteNote(value)} onTag={ToggleTag} />)}</Box>
       {visible.length > visibleLimit && <Button variant="outlined" color="neutral" sx={{ mt: 3 }} onClick={() => setVisibleLimit(limit => limit + 100)}>Show more notes ({visible.length - visibleLimit} remaining)</Button>}
     </Box>
@@ -280,7 +291,7 @@ export function DesktopApp(): React.JSX.Element {
 // MountDesktopApp mounts the Joy desktop browser.
 export function MountDesktopApp(): void {
   const element = document.getElementById('react-desktop-root');
-  if (element) createRoot(element).render(<DesktopApp />);
+  if (element) createRoot(element).render(<ReadGate><DesktopApp /></ReadGate>);
 }
 
 MountDesktopApp();

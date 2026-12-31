@@ -259,7 +259,7 @@ const docTemplate = `{
         },
         "/v1/get/namespaces": {
             "get": {
-                "description": "Retrieve a list of all active namespaces currently in cache",
+                "description": "Retrieve a list of all visible namespaces, including empty collections",
                 "consumes": [
                     "application/json"
                 ],
