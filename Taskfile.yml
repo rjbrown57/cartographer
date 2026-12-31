@@ -33,7 +33,7 @@ tasks:
     - go fmt ./...
     - goreleaser --snapshot --clean --config ./.goreleaser.yml
   generate:
-    desc: "Generate note-like data and add it to cartographer. Can re-run to add more data"
+    desc: "Generate note-like data and add it to cartographer (set CARTOGRAPHER_SERVICE_TOKEN when auth is enabled)"
     vars:
       num: 2500
       profile: mixed
@@ -64,7 +64,7 @@ tasks:
     cmds:
     - go list ./... | grep -v '/web/node_modules/' | xargs go test
   test-basic-explorer:
-    desc: "test basic explorer"
+    desc: "test basic explorer (set CARTOGRAPHER_SERVICE_TOKEN when auth is enabled)"
     cmds:
     - task build-basic-explorer
     - task compose
@@ -73,6 +73,10 @@ tasks:
     desc: "generate swagger"
     cmds:
     - swag init -g pkg/types/ui/v1.go -d . -o ./pkg/types/ui/docs
+  docs:
+    desc: "serve MkDocs documentation locally"
+    cmds:
+    - mkdocs serve --dev-addr 127.0.0.1:8000
   kind:
     desc: "create kind cluster and install cartographer"
     cmds:

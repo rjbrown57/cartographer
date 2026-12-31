@@ -1,0 +1,37 @@
+site_name: Cartographer
+site_description: Self-hosted notes and knowledge base for development teams
+site_url: https://rjbrown57.github.io/cartographer/
+repo_url: https://github.com/rjbrown57/cartographer
+repo_name: rjbrown57/cartographer
+docs_dir: docs
+theme:
+  name: readthedocs
+nav:
+  - Home: index.md
+  - Getting started:
+      - Local knowledge base: getting-started/local.md
+      - Shared knowledge base: getting-started/shared.md
+  - Concepts:
+      - Notes: concepts/notes.md
+      - Namespaces: concepts/namespaces.md
+      - Search and navigation: concepts/search-and-navigation.md
+      - Templates: concepts/templates.md
+  - Operate:
+      - Configuration: operate/configuration.md
+      - Authentication and access: operate/authentication-and-access.md
+      - Backup and restore: operate/backups-and-restore.md
+      - Deployment: operate/deployment.md
+  - Integrate:
+      - REST API: integrate/rest-api.md
+      - gRPC: integrate/grpc.md
+      - MCP: integrate/mcp.md
+      - Explorers: integrate/explorers.md
+  - Reference:
+      - CLI: reference/cli.md
+      - Configuration: reference/configuration.md
+      - Generated API references: reference/generated-api.md
+  - Contribute:
+      - Development: contribute/development.md
+      - Architecture: contribute/architecture.md
+      - Backend storage: contribute/backend.md
+      - Building explorers: contribute/explorers.md

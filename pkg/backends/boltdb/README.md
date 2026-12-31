@@ -1,5 +1,7 @@
 # BoltDB Backend
 
+The user-facing architecture and storage overview is maintained in the [contributor backend guide](../../../docs/contribute/backend.md). This README keeps the backend-specific implementation notes close to the package.
+
 This backend stores Cartographer records in a single bbolt database file (path supplied via `BoltDBBackendOptions.Path`). All payloads are JSON-serialized before being written.
 
 ## Layout

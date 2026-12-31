@@ -1,5 +1,3 @@
 # Cartographer Helm Chart
 
-A helm chart to use with Cartographer. 
-
-`config` directory is provided as an example.
+This chart deploys Cartographer to Kubernetes. See the [deployment guide](../../docs/operate/deployment.md) for the recommended workflow and `values.yaml` for available settings.
