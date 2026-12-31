@@ -1,25 +1,22 @@
 package ui
 
 import (
+	"context"
 	"crypto/subtle"
 	"strings"
-	"time"
 
+	"github.com/rjbrown57/cartographer/pkg/types/authn"
 	"github.com/rjbrown57/cartographer/pkg/types/config"
 	bolt "go.etcd.io/bbolt"
 )
 
-// GRPCPrincipal identifies a service authenticated on the gRPC transport.
-type GRPCPrincipal struct {
-	ID    string
-	Type  string
-	Name  string
-	Admin bool
-}
+// GRPCPrincipal is an alias of the shared, verified Cartographer identity.
+type GRPCPrincipal = authn.Principal
 
 // GRPCAuthorizer resolves service credentials and applies namespace grants for gRPC.
 type GRPCAuthorizer struct {
 	store         *accessStore
+	authenticator authn.Authenticator
 	internalToken string
 }
 
@@ -33,74 +30,80 @@ func NewGRPCAuthorizer(_ *config.ServerConfig, db *bolt.DB, internalToken ...str
 	if len(internalToken) > 0 {
 		token = internalToken[0]
 	}
-	return &GRPCAuthorizer{store: store, internalToken: token}, nil
+	return newGRPCAuthorizerWithStore(store, token), nil
 }
 
-// Authenticate resolves an opaque service secret without exposing stored secrets.
-func (a *GRPCAuthorizer) Authenticate(secret string) (*GRPCPrincipal, bool) {
-	if a == nil || a.store == nil || strings.TrimSpace(secret) == "" {
+// newGRPCAuthorizerWithStore builds the shared public provider chain once.
+func newGRPCAuthorizerWithStore(store *accessStore, internalToken string) *GRPCAuthorizer {
+	return &GRPCAuthorizer{store: store, authenticator: newAuthenticator(store), internalToken: internalToken}
+}
+
+// authenticateBearer handles the private server identity and delegates public
+// bearer verification to the same provider used by HTTP.
+func (a *GRPCAuthorizer) authenticateBearer(ctx context.Context, secret string) (*GRPCPrincipal, bool) {
+	if a == nil || a.store == nil || ctx.Err() != nil || strings.TrimSpace(secret) == "" {
 		return nil, false
 	}
+	secret = strings.TrimSpace(secret)
 	if a.internalToken != "" && subtle.ConstantTimeCompare([]byte(secret), []byte(a.internalToken)) == 1 {
-		return &GRPCPrincipal{ID: "internal", Type: "internal", Name: "HTTP server", Admin: true}, true
+		return &GRPCPrincipal{ID: "internal", Type: "internal", Name: "HTTP server", Admin: true, Method: authn.InternalToken}, true
 	}
-	hash := credentialHash(strings.TrimSpace(secret))
-	a.store.mu.RLock()
-	defer a.store.mu.RUnlock()
-	for _, key := range a.store.state.Keys {
-		if key.Hash != hash || key.OwnerType != "service" || key.ExpiresAt != nil && !time.Now().Before(*key.ExpiresAt) {
-			continue
-		}
-		service, ok := a.store.state.Services[key.OwnerID]
-		if ok && !service.Disabled {
-			return &GRPCPrincipal{ID: service.ID, Type: "service", Name: service.Name}, true
-		}
+	actor, err := a.authenticator.Authenticate(ctx, authn.Credential{Kind: authn.Bearer, Secret: secret})
+	if err != nil || (actor.Type != authn.User && actor.Type != authn.Service) {
+		return nil, false
 	}
-	return nil, false
+	return &actor, true
 }
 
-// AuthenticateRead resolves service or personal keys. Only Authenticate may
-// establish a service identity for mutations.
+// Authenticate resolves a service key for mutations. Personal keys remain
+// read-only on gRPC, regardless of the account's local Writer/Admin grants.
+func (a *GRPCAuthorizer) Authenticate(secret string) (*GRPCPrincipal, bool) {
+	return a.AuthenticateContext(context.Background(), secret)
+}
+
+// AuthenticateContext verifies a mutation credential using the request context.
+func (a *GRPCAuthorizer) AuthenticateContext(ctx context.Context, secret string) (*GRPCPrincipal, bool) {
+	actor, ok := a.authenticateBearer(ctx, secret)
+	if !ok || (actor.Type != authn.Service && actor.Type != "internal") {
+		return nil, false
+	}
+	return actor, true
+}
+
+// AuthenticateRead resolves either a service or a personal key.
 func (a *GRPCAuthorizer) AuthenticateRead(secret string) (*GRPCPrincipal, bool) {
-	if principal, ok := a.Authenticate(secret); ok {
-		return principal, true
-	}
-	if a == nil || a.store == nil || strings.TrimSpace(secret) == "" {
-		return nil, false
-	}
-	hash := credentialHash(strings.TrimSpace(secret))
-	now := time.Now()
-	a.store.mu.RLock()
-	defer a.store.mu.RUnlock()
-	for _, key := range a.store.state.Keys {
-		if key.OwnerType != "user" || subtle.ConstantTimeCompare([]byte(key.Hash), []byte(hash)) != 1 || key.ExpiresAt != nil && !now.Before(*key.ExpiresAt) {
-			continue
-		}
-		if user, active := activeUser(a.store.state, key.OwnerID, now); active {
-			return &GRPCPrincipal{ID: user.ID, Type: "user", Name: user.Name, Admin: user.Admin}, true
-		}
-	}
-	return nil, false
+	return a.authenticateBearer(context.Background(), secret)
 }
 
-// CanRead checks current grants, including writer grants.
-// ResolveReadPrincipal allows unauthenticated callers only if the instance has
-// explicitly published namespace reader grants for the virtual anonymous owner.
+// ResolveReadPrincipal allows an anonymous caller only if an administrator
+// has published at least one namespace explicitly.
 func (a *GRPCAuthorizer) ResolveReadPrincipal(secret string) (*GRPCPrincipal, bool) {
+	return a.ResolveReadPrincipalContext(context.Background(), secret)
+}
+
+// ResolveReadPrincipalContext resolves a read identity with the request context.
+func (a *GRPCAuthorizer) ResolveReadPrincipalContext(ctx context.Context, secret string) (*GRPCPrincipal, bool) {
 	if secret != "" {
-		return a.AuthenticateRead(secret)
+		return a.authenticateBearer(ctx, secret)
 	}
-	if a == nil || a.store == nil {
+	if a == nil || a.store == nil || ctx.Err() != nil {
 		return nil, false
 	}
-	a.store.mu.RLock()
-	defer a.store.mu.RUnlock()
-	if hasAnonymousReadGrants(a.store.state.Grants) {
-		return &GRPCPrincipal{ID: anonymousOwner, Type: anonymousOwner, Name: "Anonymous"}, true
+	return a.store.anonymousReadPrincipal()
+}
+
+// anonymousReadPrincipal resolves the virtual public identity as an authorization
+// policy, not a credential provider; both transports apply the same policy.
+func (s *accessStore) anonymousReadPrincipal() (*authn.Principal, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if hasAnonymousReadGrants(s.state.Grants) {
+		return &authn.Principal{ID: anonymousOwner, Type: anonymousOwner, Name: "Anonymous"}, true
 	}
 	return nil, false
 }
 
+// CanRead checks the current grants, including writer grants.
 func (a *GRPCAuthorizer) CanRead(principal *GRPCPrincipal, namespace string) bool {
 	if a == nil || principal == nil {
 		return false
@@ -157,7 +160,7 @@ func (a *GRPCAuthorizer) AuditMutation(principal *GRPCPrincipal, operation, name
 		return
 	}
 	_ = a.store.mutateAccessState(func(state *accessState) error {
-		appendAudit(state, accessPrincipal{Type: "service", ID: principal.ID, Name: principal.Name}, operation, namespace, "")
+		appendAudit(state, *principal, operation, namespace, "")
 		return nil
 	})
 }

@@ -93,7 +93,7 @@ func NewGinServer(carto *client.CartographerClient, o *config.WebConfig, archive
 		if provider, ok := archives[0].(interface{ AccessAuthorizer() *GRPCAuthorizer }); ok {
 			if authorizer := provider.AccessAuthorizer(); authorizer != nil {
 				// HTTP mutations and gRPC audits must serialize on the same state snapshot.
-				access = newAccessManagerWithStore(o, authorizer.store)
+				access = newAccessManagerWithStore(o, authorizer.store, authorizer.authenticator)
 			}
 		}
 		if provider, ok := archives[0].(interface{ AccessDB() *bolt.DB }); ok {

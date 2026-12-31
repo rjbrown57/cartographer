@@ -273,6 +273,20 @@ func TestReadAuthPolicies(t *testing.T) {
 				if _, err := cl.Get(ctx, publicGet); err != nil {
 					t.Fatalf("anonymous published namespace: %v", err)
 				}
+				for _, header := range []string{"Basic bogus", "Bearer ", "Bearer invalid"} {
+					invalid := metadata.AppendToOutgoingContext(ctx, "authorization", header)
+					if _, err := cl.Get(invalid, publicGet); status.Code(err) != codes.Unauthenticated {
+						t.Fatalf("invalid supplied authorization became Anonymous: %q %v", header, err)
+					}
+					stream, err := cl.StreamGet(invalid, &proto.CartographerStreamGetRequest{Request: &proto.CartographerRequest{Namespace: "team-a"}})
+					if err == nil {
+						_, err = stream.Recv()
+					}
+					if status.Code(err) != codes.Unauthenticated {
+						t.Fatalf("invalid supplied stream authorization became Anonymous: %q %v", header, err)
+					}
+				}
+
 				if _, err := cl.Get(ctx, req); status.Code(err) != codes.Unauthenticated {
 					t.Fatalf("anonymous private namespace: %v", err)
 				}

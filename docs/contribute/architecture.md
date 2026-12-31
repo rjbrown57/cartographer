@@ -27,3 +27,25 @@ The diagram is versioned as [Graphviz source](assets/request-flow.dot) and rende
 ```bash
 dot -Tsvg docs/contribute/assets/request-flow.dot -o docs/contribute/assets/request-flow.svg
 ```
+
+## Authentication providers
+
+![Authentication flow from HTTP and gRPC through the shared credential provider chain, local principal resolver and namespace authorization](assets/authentication-flow.svg)
+
+`pkg/types/authn/` defines three transport-independent contracts:
+
+- **Provider** verifies a credential and returns a verified `Identity` bound to a stable internal user or service ID. It cannot supply an administrator role or namespace grants.
+- **PrincipalResolver** resolves the current local account/service and its administrator role into a `Principal`. It rejects inactive or missing identities.
+- **Authenticator** exposes the composed verification and principal resolution operation to both transports. The shared `Chain` only tries another provider when the first explicitly reports that it does not handle the credential. Invalid, expired, revoked or unverifiable credentials and provider errors fail closed.
+
+`pkg/types/ui/local_authenticator.go` implements the local credential provider and principal resolver over the existing access store. `newAuthenticator` is the composition point: the server constructs the chain once and the HTTP router reuses it from the gRPC authorizer. Neither the provider nor the resolver depends on Gin or gRPC. Request handlers still decide which authenticated principal types may perform operations; for example, personal bearer keys cannot mutate gRPC data and service keys cannot mutate HTTP data.
+
+The initial bootstrap token and private in-memory gRPC transport identity remain separate server-controlled flows, not public identity providers. Anonymous access remains a namespace authorization policy and cannot be returned by a public provider. Public-read and gRPC authentication opt-outs retain their existing meanings.
+
+To add an identity source, implement `authn.Provider` and register it at the composition point. For an external identity, establish a trusted binding to an internal Cartographer account (for example, an OIDC issuer/subject pair), never an email or unverified claim. The existing local resolver determines the current role; namespace authorization, revocation of local accounts/grants, and data handling remain unchanged. Provider-specific login redirects, credential verification, and identity bindings would be implemented by that feature; no external provider is enabled by this refactor.
+
+The diagram is maintained as [Graphviz source](assets/authentication-flow.dot); regenerate it with:
+
+```bash
+dot -Tsvg docs/contribute/assets/authentication-flow.dot -o docs/contribute/assets/authentication-flow.svg
+```
