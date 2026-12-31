@@ -1,28 +1,30 @@
-declare const marked: {
-    parse(markdown: string): string | Promise<string>;
-};
+import createDOMPurify from 'dompurify';
+import { marked } from 'marked';
 
-declare const DOMPurify: {
-    sanitize(html: string): string;
-};
+// Use one self-hosted sanitizer for all note and template rendering. Restrict
+// note markup to HTML so raw SVG/MathML and styling cannot cross the UI boundary.
+const purifier = typeof window === 'undefined' ? undefined : createDOMPurify(window);
 
-// RenderMarkdown converts note markdown into sanitized HTML for either UI shell.
+// RenderMarkdown converts untrusted note markdown into sanitized HTML.
 export function RenderMarkdown(markdown: string): string {
-    if (typeof marked === 'undefined' || typeof DOMPurify === 'undefined') {
+    if (!purifier?.isSupported) {
         return EscapeHTML(markdown).replace(/\n/g, '<br>');
     }
 
-    const rendered = marked.parse(markdown || '');
+    const rendered = marked.parse(markdown || '', { async: false });
     if (typeof rendered !== 'string') {
         return EscapeHTML(markdown).replace(/\n/g, '<br>');
     }
 
-    return DOMPurify.sanitize(rendered);
+    return purifier.sanitize(rendered, {
+        USE_PROFILES: { html: true },
+        FORBID_TAGS: ['form', 'style', 'iframe', 'object', 'embed'],
+        FORBID_ATTR: ['style', 'srcdoc'],
+    });
 }
 
 // EscapeHTML protects the plain-text markdown fallback.
 function EscapeHTML(value: string): string {
-    const div = document.createElement('div');
-    div.textContent = value;
-    return div.innerHTML;
+    return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
