@@ -123,7 +123,9 @@ func decodeBackendNote(value []byte) (*proto.Note, error) {
 	}
 
 	if note.Title == "" && note.Url != "" {
-		note.SetTitle()
+		if err := note.SetTitle(); err != nil {
+			return nil, err
+		}
 	}
 	if note.Body == "" && note.Url != "" {
 		note.Body = note.Url
