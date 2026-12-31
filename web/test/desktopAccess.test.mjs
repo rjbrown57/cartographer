@@ -15,7 +15,7 @@ test('desktop refreshes note actions after login and logout in the same namespac
     }
     document.body.innerHTML = '<div id="react-desktop-root"></div>';
 
-    const visitor = { admin: false, configured: true, bootstrap: false, writerNamespaces: [], writerPatterns: [], canCreateNamespace: false, canManageTemplates: false };
+    const visitor = { readAuthRequired: false, admin: false, configured: true, bootstrap: false, writerNamespaces: [], writerPatterns: [], canCreateNamespace: false, canManageTemplates: false };
     const writer = { ...visitor, user: { id: 'writer', name: 'Writer', username: 'writer', admin: false }, writerNamespaces: ['default'], canCreateNamespace: true, canManageTemplates: true };
     let session = visitor;
     globalThis.fetch = async (path, init = {}) => {

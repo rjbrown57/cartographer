@@ -5,11 +5,9 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"hash/fnv"
 	"io"
 	"net"
 	"net/http"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -41,11 +39,11 @@ type accessPrincipal struct {
 }
 
 type accessManager struct {
-	store          *accessStore
-	legacy         *adminAuthenticator
-	attemptMu      sync.Mutex
-	loginAttempts  map[string]loginAttempt
-	namespaceLocks [64]sync.Mutex
+	store           *accessStore
+	disableReadAuth bool
+	legacy          *adminAuthenticator
+	attemptMu       sync.Mutex
+	loginAttempts   map[string]loginAttempt
 }
 
 type loginAttempt struct {
@@ -54,14 +52,17 @@ type loginAttempt struct {
 }
 
 type accessSessionResponse struct {
-	Admin              bool        `json:"admin"`
-	Configured         bool        `json:"configured"`
-	Bootstrap          bool        `json:"bootstrap"`
-	User               *accessUser `json:"user,omitempty"`
-	WriterNamespaces   []string    `json:"writerNamespaces"`
-	WriterPatterns     []string    `json:"writerPatterns"`
-	CanCreateNamespace bool        `json:"canCreateNamespace"`
-	CanManageTemplates bool        `json:"canManageTemplates"`
+	AnonymousReadAvailable bool        `json:"anonymousReadAvailable"`
+	PublicReaderNamespaces []string    `json:"publicReaderNamespaces"`
+	ReadAuthRequired       bool        `json:"readAuthRequired"`
+	Admin                  bool        `json:"admin"`
+	Configured             bool        `json:"configured"`
+	Bootstrap              bool        `json:"bootstrap"`
+	User                   *accessUser `json:"user,omitempty"`
+	ReaderNamespaces       []string    `json:"readerNamespaces"`
+	WriterNamespaces       []string    `json:"writerNamespaces"`
+	CanCreateNamespace     bool        `json:"canCreateNamespace"`
+	CanManageTemplates     bool        `json:"canManageTemplates"`
 }
 
 // newAccessManager binds HTTP authentication to persisted access state.
@@ -75,7 +76,7 @@ func newAccessManager(webConfig *config.WebConfig, db *bolt.DB) (*accessManager,
 
 // newAccessManagerWithStore binds HTTP authentication to the server's shared access store.
 func newAccessManagerWithStore(webConfig *config.WebConfig, store *accessStore) *accessManager {
-	return &accessManager{store: store, legacy: newAdminAuthenticator(webConfig), loginAttempts: make(map[string]loginAttempt)}
+	return &accessManager{store: store, disableReadAuth: webConfig.Auth.DisableReadAuth, legacy: newAdminAuthenticator(webConfig), loginAttempts: make(map[string]loginAttempt)}
 }
 
 // pruneLoginAttempts removes elapsed windows while the attempt mutex is held.
@@ -138,13 +139,10 @@ func (a *accessManager) recordLoginAttempt(key string, success bool) {
 	a.loginAttempts[key] = attempt
 }
 
-// lockNamespaceWrite serializes HTTP mutations of one namespace through a bounded lock table.
+// lockNamespaceWrite coordinates HTTP writes and namespace deletion with
+// authenticated gRPC service writes through the shared access store.
 func (a *accessManager) lockNamespaceWrite(namespace string) func() {
-	hash := fnv.New32a()
-	_, _ = hash.Write([]byte(namespace))
-	lock := &a.namespaceLocks[hash.Sum32()%uint32(len(a.namespaceLocks))]
-	lock.Lock()
-	return lock.Unlock
+	return a.store.lockNamespaceWrite(namespace)
 }
 
 // hasUsers reports whether bootstrap has already completed.
@@ -197,7 +195,7 @@ func (a *accessManager) principal(c *gin.Context) *accessPrincipal {
 
 // canWrite reports whether the caller has an exact namespace grant.
 func (a *accessManager) canWrite(actor *accessPrincipal, namespace string) bool {
-	if actor == nil {
+	if actor == nil || !validAccessNamespace(namespace) {
 		return false
 	}
 	if actor.Admin {
@@ -205,16 +203,12 @@ func (a *accessManager) canWrite(actor *accessPrincipal, namespace string) bool 
 	}
 	a.store.mu.RLock()
 	defer a.store.mu.RUnlock()
-	return grantMatchesAny(a.store.state.Grants, actor.Type, actor.ID, namespace)
+	return grantMatchesAny(a.store.state.Grants, actor.Type, actor.ID, namespace, true)
 }
 
-// grantMatches checks an exact namespace or a full regular-expression match.
+// grantMatches checks exact namespace names only.
 func grantMatches(grant accessGrant, namespace string) bool {
-	if !grant.Regex {
-		return grant.Namespace == namespace
-	}
-	pattern, err := regexp.Compile("^(?:" + grant.Namespace + ")$")
-	return err == nil && pattern.MatchString(namespace)
+	return grant.Namespace == namespace
 }
 
 // canManageTemplates grants shared template changes to admins and human writers.
@@ -231,7 +225,7 @@ func (a *accessManager) canManageTemplates(actor *accessPrincipal) bool {
 	a.store.mu.RLock()
 	defer a.store.mu.RUnlock()
 	for _, grant := range a.store.state.Grants {
-		if grant.OwnerType == "user" && grant.OwnerID == actor.ID {
+		if grant.OwnerType == "user" && grant.OwnerID == actor.ID && grantAllowsWrite(grant) {
 			return true
 		}
 	}
@@ -257,6 +251,69 @@ func safeMutation(c *gin.Context, actor *accessPrincipal) bool {
 		return false
 	}
 	return true
+}
+
+// requireDataReader authenticates HTTP data reads and makes their verified
+// principal available to scoped reads. Service keys remain read-only on HTTP.
+func (a *accessManager) requireDataReader(allowAnonymous bool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Header("Cache-Control", "private, no-store")
+		if !a.disableReadAuth {
+			actor := a.principal(c)
+			if actor == nil {
+				header := c.GetHeader("Authorization")
+				resolver := GRPCAuthorizer{store: a.store}
+				if strings.HasPrefix(header, "Bearer ") {
+					if service, ok := resolver.Authenticate(strings.TrimPrefix(header, "Bearer ")); ok {
+						actor = &accessPrincipal{Type: "service", ID: service.ID, Name: service.Name}
+					}
+				}
+			}
+			if actor == nil && allowAnonymous && c.GetHeader("Authorization") == "" {
+				resolver := GRPCAuthorizer{store: a.store}
+				if public, ok := resolver.ResolveReadPrincipal(""); ok {
+					actor = &accessPrincipal{Type: public.Type, ID: public.ID, Name: public.Name}
+				}
+			}
+			if actor == nil {
+				denyAccess(c, nil)
+				return
+			}
+			c.Set("accessActor", *actor)
+		}
+		c.Next()
+	}
+}
+
+// canRead applies the same namespace policy as public gRPC. The public-read
+// setting intentionally bypasses namespace isolation as well as authentication.
+func (a *accessManager) canRead(actor accessPrincipal, namespace string) bool {
+	if a.disableReadAuth {
+		return true
+	}
+	a.store.mu.RLock()
+	defer a.store.mu.RUnlock()
+	return canReadNamespace(a.store.state.Grants, actor.Type, actor.ID, actor.Admin, namespace)
+}
+
+func (a *accessManager) requireNamespaceReader() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		namespace, err := proto.GetNamespace(c.Query("namespace"))
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"message": "Invalid namespace"})
+			return
+		}
+		actor := currentActor(c)
+		if !a.canRead(actor, namespace) {
+			if actor.Type == anonymousOwner {
+				denyAccess(c, nil)
+			} else {
+				denyAccess(c, &actor)
+			}
+			return
+		}
+		c.Next()
+	}
 }
 
 // requireAccessAdmin protects instance-wide HTTP operations.
@@ -293,26 +350,8 @@ func (a *accessManager) requireTemplateWriter() gin.HandlerFunc {
 	}
 }
 
-// namespaceExists checks the live note index and the HTTP-created namespace registry.
-func (a *accessManager) namespaceExists(carto *client.CartographerClient, namespace string) (bool, error) {
-	a.store.mu.RLock()
-	_, known := a.store.state.Namespaces[namespace]
-	a.store.mu.RUnlock()
-	if known {
-		return true, nil
-	}
-	if carto == nil {
-		return false, nil
-	}
-	result, err := carto.Client.Get(carto.Ctx, &proto.CartographerGetRequest{Request: &proto.CartographerRequest{}, Type: proto.RequestType_REQUEST_TYPE_NAMESPACE})
-	if err != nil {
-		return false, err
-	}
-	return slices.Contains(result.GetResponse().GetMsg(), namespace), nil
-}
-
 // requireNoteWriter checks namespace writes before the existing HTTP handler calls gRPC.
-func (a *accessManager) requireNoteWriter(carto *client.CartographerClient) gin.HandlerFunc {
+func (a *accessManager) requireNoteWriter(_ *client.CartographerClient) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		actor := a.principal(c)
 		if actor == nil {
@@ -348,47 +387,28 @@ func (a *accessManager) requireNoteWriter(carto *client.CartographerClient) gin.
 			c.AbortWithStatus(http.StatusBadRequest)
 			return
 		}
-		newNamespace := false
-		if c.Request.Method == http.MethodPost {
-			// Hold this namespace through the write and creator grant so another writer sees the result.
-			defer a.lockNamespaceWrite(namespace)()
-			exists, err := a.namespaceExists(carto, namespace)
-			if err != nil {
-				c.AbortWithStatus(http.StatusInternalServerError)
-				return
-			}
-			newNamespace = !exists
-		}
-		if newNamespace {
-			if actor.Type != "user" {
-				denyAccess(c, actor)
-				return
-			}
-		} else if !a.canWrite(actor, namespace) {
+		defer a.lockNamespaceWrite(namespace)()
+		if !a.canWrite(actor, namespace) {
 			denyAccess(c, actor)
 			return
+		}
+		// Administrators can provision a namespace directly or when saving its
+		// first note. Non-admins must already have an explicit writer grant.
+		if c.Request.Method == http.MethodPost && actor.Admin {
+			if err := (&GRPCAuthorizer{store: a.store}).RegisterNamespace(namespace); err != nil {
+				accessError(c, err)
+				return
+			}
 		}
 		c.Set("accessActor", *actor)
 		c.Next()
 		if c.Writer.Status() < 400 {
-			if newNamespace {
-				_ = a.store.mutateAccessState(func(state *accessState) error {
-					if _, exists := state.Namespaces[namespace]; !exists {
-						state.Namespaces[namespace] = accessNamespace{Name: namespace, CreatorID: actor.ID}
-						grant := accessGrant{OwnerType: "user", OwnerID: actor.ID, Namespace: namespace}
-						if !slices.Contains(state.Grants, grant) {
-							state.Grants = append(state.Grants, grant)
-						}
-					}
-					return nil
-				})
-			}
 			a.auditSuccess(c, *actor, "note."+strings.ToLower(c.Request.Method), namespace, target)
 		}
 	}
 }
 
-// requireNamespaceDelete allows the creator with a grant or an instance admin.
+// requireNamespaceDelete allows only an instance admin to remove a namespace.
 func (a *accessManager) requireNamespaceDelete() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		actor := a.principal(c)
@@ -399,10 +419,7 @@ func (a *accessManager) requireNamespaceDelete() gin.HandlerFunc {
 		}
 		// Coordinate deletion with HTTP creation and writes in the same namespace.
 		defer a.lockNamespaceWrite(namespace)()
-		a.store.mu.RLock()
-		owner := a.store.state.Namespaces[namespace].CreatorID
-		a.store.mu.RUnlock()
-		if actor == nil || !actor.Admin && !(actor.Type == "user" && actor.ID == owner && a.canWrite(actor, namespace)) {
+		if actor == nil || !actor.Admin {
 			denyAccess(c, actor)
 			return
 		}

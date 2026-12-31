@@ -11,6 +11,7 @@ import (
 
 type Notifier struct {
 	Subscribers map[int]*Subscriber
+	nextID      int
 	mu          sync.RWMutex
 }
 
@@ -31,7 +32,8 @@ func (n *Notifier) Subscribe() *Subscriber {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	s := &Subscriber{Id: len(n.Subscribers), Channel: make(chan any)}
+	s := &Subscriber{Id: n.nextID, Channel: make(chan any, 1)}
+	n.nextID++
 	log.Infof("Add Subscriber %d to notifications", s.Id)
 	n.Subscribers[s.Id] = s
 	return s
@@ -44,7 +46,10 @@ func (n *Notifier) Publish(pr any) {
 
 	// Update to only publish to type matched channels
 	for _, s := range n.Subscribers {
-		s.Channel <- pr
+		select {
+		case s.Channel <- pr:
+		default: // A pending notification already triggers a fresh snapshot.
+		}
 	}
 }
 
@@ -52,7 +57,11 @@ func (n *Notifier) Publish(pr any) {
 func (n *Notifier) Unsubscribe(ctx context.Context, Id int) {
 	// Block until done
 	<-ctx.Done()
+	n.Remove(Id)
+}
 
+// Remove immediately unregisters a stream without waiting for context cancellation.
+func (n *Notifier) Remove(Id int) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 

@@ -130,7 +130,10 @@ func TestHTTPWorksWithGRPCTLS(t *testing.T) {
 	if response.Code != http.StatusCreated {
 		t.Fatalf("HTTP note write through internal gRPC failed: %d %s", response.Code, response.Body.String())
 	}
-	response = request(http.MethodGet, "/v1/get?namespace=default&id=tls-note", "", nil)
+	if anonymous := request(http.MethodGet, "/v1/get?namespace=default&id=tls-note", "", nil); anonymous.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous read returned %d", anonymous.Code)
+	}
+	response = request(http.MethodGet, "/v1/get?namespace=default&id=tls-note", "", session)
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "protected content") {
 		t.Fatalf("HTTP note read through internal gRPC failed: %d %s", response.Code, response.Body.String())
 	}

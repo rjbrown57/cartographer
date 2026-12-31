@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -67,8 +66,8 @@ func TestLoginAttemptBounds(t *testing.T) {
 	}
 }
 
-// TestConcurrentNamespaceCreation allows only the first HTTP writer to create a namespace.
-func TestConcurrentNamespaceCreation(t *testing.T) {
+// TestOnlyAdminsCreateNamespaces denies namespace claiming before any data exists.
+func TestOnlyAdminsCreateNamespaces(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	access, err := newAccessManager(&config.WebConfig{Auth: config.AuthConfig{AdminToken: "bootstrap-secret"}}, nil)
 	if err != nil {
@@ -78,50 +77,29 @@ func TestConcurrentNamespaceCreation(t *testing.T) {
 	router.POST("/bootstrap", access.bootstrapAccess)
 	router.POST("/users", access.requireAccessAdmin(), access.createAccessUser)
 	router.POST("/login", access.loginAccess)
-	entered := make(chan struct{}, 2)
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	defer releaseOnce.Do(func() { close(release) })
-	router.POST("/notes", access.requireNoteWriter(nil), func(c *gin.Context) {
-		entered <- struct{}{}
-		<-release
-		c.Status(http.StatusCreated)
-	})
+	router.POST("/namespaces", access.requireAccessAdmin(), access.createAccessNamespace)
+	router.POST("/notes", access.requireNoteWriter(nil), func(c *gin.Context) { c.Status(http.StatusCreated) })
 	admin := accessRequest(router, http.MethodPost, "/bootstrap", `{"token":"bootstrap-secret","username":"root","password":"correct horse battery staple"}`, nil, "")
 	adminCookie := admin.Result().Cookies()[1]
-	for _, username := range []string{"alice", "bob"} {
-		created := accessRequest(router, http.MethodPost, "/users", fmt.Sprintf(`{"username":%q,"password":"another good password"}`, username), adminCookie, "")
-		if created.Code != http.StatusCreated {
-			t.Fatalf("create %s: %d", username, created.Code)
-		}
+	created := accessRequest(router, http.MethodPost, "/users", `{"username":"alice","password":"another good password"}`, adminCookie, "")
+	if created.Code != http.StatusCreated {
+		t.Fatal(created.Body.String())
 	}
 	alice := accessRequest(router, http.MethodPost, "/login", `{"username":"alice","password":"another good password"}`, nil, "").Result().Cookies()[0]
-	bob := accessRequest(router, http.MethodPost, "/login", `{"username":"bob","password":"another good password"}`, nil, "").Result().Cookies()[0]
-	first := make(chan *httptest.ResponseRecorder, 1)
-	second := make(chan *httptest.ResponseRecorder, 1)
-	go func() { first <- accessRequest(router, http.MethodPost, "/notes", `{"namespace":"shared"}`, alice, "") }()
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("first writer did not reach note handler")
+	if response := accessRequest(router, http.MethodPost, "/notes", `{"namespace":"shared"}`, alice, ""); response.Code != http.StatusForbidden {
+		t.Fatal(response.Body.String())
 	}
-	started := make(chan struct{})
-	go func() {
-		close(started)
-		second <- accessRequest(router, http.MethodPost, "/notes", `{"namespace":"shared"}`, bob, "")
-	}()
-	<-started
-	select {
-	case <-entered:
-		t.Fatal("second writer entered the new namespace before the first write committed")
-	case <-time.After(100 * time.Millisecond):
+	if response := accessRequest(router, http.MethodPost, "/namespaces", `{"namespace":"shared"}`, alice, ""); response.Code != http.StatusForbidden {
+		t.Fatal(response.Body.String())
 	}
-	releaseOnce.Do(func() { close(release) })
-	if response := <-first; response.Code != http.StatusCreated {
-		t.Fatalf("first writer: %d", response.Code)
+	if response := accessRequest(router, http.MethodPost, "/namespaces", `{"namespace":"shared"}`, adminCookie, ""); response.Code != http.StatusCreated {
+		t.Fatal(response.Body.String())
 	}
-	if response := <-second; response.Code != http.StatusForbidden {
-		t.Fatalf("second writer: %d", response.Code)
+	if response := accessRequest(router, http.MethodPost, "/notes", `{"namespace":"shared"}`, alice, ""); response.Code != http.StatusForbidden {
+		t.Fatal(response.Body.String())
+	}
+	if len(access.store.state.Grants) != 0 || access.store.state.Namespaces["shared"].Name != "shared" {
+		t.Fatal("unexpected grant or missing namespace")
 	}
 }
 
@@ -262,7 +240,7 @@ func bootstrapUserID(t *testing.T, router *gin.Engine, cookie *http.Cookie) stri
 	return ""
 }
 
-// TestNamespaceAccess enforces writer grants and creator deletion at the HTTP boundary.
+// TestNamespaceAccess enforces explicit grants and administrator deletion.
 func TestNamespaceAccess(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	access, err := newAccessManager(&config.WebConfig{Auth: config.AuthConfig{AdminToken: "bootstrap-secret"}}, nil)
@@ -298,8 +276,8 @@ func TestNamespaceAccess(t *testing.T) {
 	if response.Code != http.StatusForbidden {
 		t.Fatalf("missing request verification: %d", response.Code)
 	}
-	if response := accessRequest(router, http.MethodPost, "/notes", `{"namespace":"team"}`, alice, ""); response.Code != http.StatusCreated {
-		t.Fatalf("creator write: %d %s", response.Code, response.Body.String())
+	if response := accessRequest(router, http.MethodPost, "/notes", `{"namespace":"team"}`, alice, ""); response.Code != http.StatusForbidden {
+		t.Fatalf("namespace claim: %d %s", response.Code, response.Body.String())
 	}
 	if response := accessRequest(router, http.MethodPost, "/notes", `{"namespace":"team"}`, bob, ""); response.Code != http.StatusForbidden {
 		t.Fatalf("ungranted writer: %d", response.Code)
@@ -313,32 +291,28 @@ func TestNamespaceAccess(t *testing.T) {
 	if response := accessRequest(router, http.MethodPost, "/grants", `{"ownerType":"user","ownerId":"`+bobID+`","namespace":"[","regex":true}`, adminCookie, ""); response.Code != http.StatusBadRequest {
 		t.Fatalf("invalid regex grant: %d", response.Code)
 	}
-	if response := accessRequest(router, http.MethodPost, "/grants", `{"ownerType":"user","ownerId":"`+bobID+`","namespace":"team|other-.*","regex":true}`, adminCookie, ""); response.Code != http.StatusCreated {
-		t.Fatalf("regex grant: %d %s", response.Code, response.Body.String())
+	if response := accessRequest(router, http.MethodPost, "/grants", `{"ownerType":"user","ownerId":"`+bobID+`","namespace":"team|other-.*","regex":true}`, adminCookie, ""); response.Code != http.StatusBadRequest {
+		t.Fatalf("legacy regex accepted: %d", response.Code)
 	}
-	if response := accessRequest(router, http.MethodPost, "/grants", `{"ownerType":"user","ownerId":"`+bobID+`","namespace":"(?i)team-.*","regex":true}`, adminCookie, ""); response.Code != http.StatusCreated {
-		t.Fatalf("Go regex grant: %d %s", response.Code, response.Body.String())
+	if response := accessRequest(router, http.MethodPost, "/grants", `{"ownerType":"user","ownerId":"`+bobID+`","namespace":"team"}`, adminCookie, ""); response.Code != http.StatusCreated {
+		t.Fatalf("explicit grant: %d %s", response.Code, response.Body.String())
 	}
 	if response := accessRequest(router, http.MethodPost, "/notes", `{"namespace":"team"}`, bob, ""); response.Code != http.StatusCreated {
-		t.Fatalf("regex writer denied: %d", response.Code)
+		t.Fatalf("explicit writer denied: %d", response.Code)
 	}
-	if response := accessRequest(router, http.MethodGet, "/can-write?namespace=TEAM-OPS", "", bob, ""); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"canWrite":true`) {
-		t.Fatalf("server permission check denied Go regex: %d %s", response.Code, response.Body.String())
-	}
-	if response := accessRequest(router, http.MethodGet, "/can-write?namespace=other-team", "", bob, ""); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"canWrite":true`) {
-		t.Fatalf("server permission check denied full regex: %d %s", response.Code, response.Body.String())
-	}
-	if response := accessRequest(router, http.MethodGet, "/can-write?namespace=team-extra", "", bob, ""); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"canWrite":true`) {
-		t.Fatalf("server permission check denied namespace grant: %d %s", response.Code, response.Body.String())
-	}
-	if response := accessRequest(router, http.MethodGet, "/can-write?namespace=xother-team", "", bob, ""); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"canWrite":false`) {
-		t.Fatalf("server permission check matched a partial namespace: %d %s", response.Code, response.Body.String())
+	for _, name := range []string{"team-extra", "other-team"} {
+		if response := accessRequest(router, http.MethodGet, "/can-write?namespace="+name, "", bob, ""); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"canWrite":false`) {
+			t.Fatalf("unexpected grant to %s: %d %s", name, response.Code, response.Body.String())
+		}
 	}
 	if response := accessRequest(router, http.MethodDelete, "/namespaces/team", "", bob, ""); response.Code != http.StatusForbidden {
-		t.Fatalf("ungranted namespace delete: %d", response.Code)
+		t.Fatalf("writer namespace delete: %d", response.Code)
 	}
-	if response := accessRequest(router, http.MethodDelete, "/namespaces/team", "", alice, ""); response.Code != http.StatusNoContent {
-		t.Fatalf("creator namespace delete: %d", response.Code)
+	if response := accessRequest(router, http.MethodDelete, "/namespaces/team", "", adminCookie, ""); response.Code != http.StatusNoContent {
+		t.Fatalf("admin namespace delete: %d", response.Code)
+	}
+	if access.store.state.Namespaces["team"].Name != "" || len(access.store.state.Grants) != 0 {
+		t.Fatal("namespace deletion left grants")
 	}
 }
 

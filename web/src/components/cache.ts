@@ -14,6 +14,14 @@ export interface CacheEntry<T> {
 // Cache keyed by query path to handle different query parameters
 // Use in-memory Map for fast access, but persist to localStorage
 const mainDataCache: Map<string, CacheEntry<CartographerData>> = new Map();
+// Until the server confirms anonymous reads are allowed, never use the query cache.
+let privateReads = true;
+
+export function setPrivateReadMode(required: boolean): void {
+    if (required) invalidateCache();
+    privateReads = required;
+    if (!required) loadCacheFromStorage();
+}
 
 // Load cache from localStorage on initialization
 function loadCacheFromStorage(): void {
@@ -48,8 +56,7 @@ function saveCacheToStorage(): void {
     }
 }
 
-// Initialize cache from localStorage
-loadCacheFromStorage();
+// The authentication gate initializes the cache only for public-read instances.
 
 export function isCacheValid<T>(cache: CacheEntry<T> | null | undefined): boolean {
     if (!cache) {
@@ -75,7 +82,7 @@ export function setNoteCacheEnabled(enabled: boolean): void {
 
 // getCacheEntry returns a stored note query when note caching is enabled.
 export function getCacheEntry(queryPath: string): CacheEntry<CartographerData> | undefined {
-    if (!isNoteCacheEnabled()) {
+    if (privateReads || !isNoteCacheEnabled()) {
         return undefined;
     }
 
@@ -103,7 +110,7 @@ export function getCacheEntry(queryPath: string): CacheEntry<CartographerData> |
 
 // setCacheEntry stores a note query when note caching is enabled.
 export function setCacheEntry(queryPath: string, data: CartographerData): void {
-    if (!isNoteCacheEnabled()) {
+    if (privateReads || !isNoteCacheEnabled()) {
         return;
     }
 

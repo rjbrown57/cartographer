@@ -4,6 +4,7 @@ cartographer:
   port: 8080
   auth:
     disableGrpcAuth: true
+    disableReadAuth: true
   web:
     address: 0.0.0.0
     port: 8081

@@ -9,7 +9,9 @@ import (
 
 	"github.com/gin-contrib/gzip"
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/rjbrown57/cartographer/pkg/log"
 	"github.com/rjbrown57/cartographer/pkg/types/backend"
 	"github.com/rjbrown57/cartographer/pkg/types/client"
@@ -20,11 +22,41 @@ import (
 	docs "github.com/rjbrown57/cartographer/pkg/types/ui/docs"
 )
 
-func prometheusHandler() gin.HandlerFunc {
-	h := promhttp.Handler()
-
+// Namespace-labelled metric samples obey data visibility, while instance-level
+// operational metrics remain available to authenticated scrapers.
+func prometheusHandler(access *accessManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		h.ServeHTTP(c.Writer, c.Request)
+		actor := currentActor(c)
+		gatherer := prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) {
+			families, err := prometheus.DefaultGatherer.Gather()
+			if err != nil {
+				return families, err
+			}
+			for _, family := range families {
+				visible := make([]*dto.Metric, 0, len(family.Metric))
+				for _, metric := range family.Metric {
+					allowed := true
+					for _, label := range metric.Label {
+						if label.GetName() == "namespace" && !access.canRead(actor, label.GetValue()) {
+							allowed = false
+							break
+						}
+					}
+					if allowed {
+						visible = append(visible, metric)
+					}
+				}
+				family.Metric = visible
+			}
+			result := make([]*dto.MetricFamily, 0, len(families))
+			for _, family := range families {
+				if len(family.Metric) > 0 {
+					result = append(result, family)
+				}
+			}
+			return result, nil
+		})
+		promhttp.HandlerFor(gatherer, promhttp.HandlerOpts{}).ServeHTTP(c.Writer, c.Request)
 	}
 }
 
@@ -106,7 +138,7 @@ func NewGinServer(carto *client.CartographerClient, o *config.WebConfig, archive
 
 	// Healthz and Metrics
 	g.GET("/healthz", healthzFunc())
-	g.GET("/metrics", prometheusHandler())
+	g.GET("/metrics", access.requireDataReader(false), prometheusHandler(access))
 
 	// Global favicon route - browsers automatically request this
 	g.GET("/favicon.ico", faviconFunc())
@@ -129,12 +161,13 @@ func NewGinServer(carto *client.CartographerClient, o *config.WebConfig, archive
 
 	// Json Endpoints
 	g.GET("/v1/ping", pingFunc(carto))
-	g.GET("/v1/get", getFunc(carto))
-	g.GET("/v1/get/tags", getTagsFunc(carto))
-	g.GET("/v1/get/namespaces", getNamespacesFunc(carto))
-	g.GET("/v1/get/tags/:tag", getByTagsFunc(carto))
+	g.GET("/v1/get", access.requireDataReader(true), access.requireNamespaceReader(), getFunc(carto))
+	g.GET("/v1/get/tags", access.requireDataReader(true), access.requireNamespaceReader(), getTagsFunc(carto))
+	g.GET("/v1/get/namespaces", access.requireDataReader(true), getNamespacesFunc(carto, access))
+	g.GET("/v1/get/tags/:tag", access.requireDataReader(true), access.requireNamespaceReader(), getByTagsFunc(carto))
 	g.POST("/v1/notes", access.requireNoteWriter(carto), postNotesFunc(carto))
 	g.DELETE("/v1/notes", access.requireNoteWriter(carto), deleteNotesFunc(carto))
+	g.POST("/v1/admin/namespaces", access.requireAccessAdmin(), access.createAccessNamespace)
 	g.DELETE("/v1/admin/namespaces/:namespace", access.requireNamespaceDelete(), deleteNamespacesFunc(carto))
 	g.GET("/v1/admin/session", access.getAccessSession)
 	g.POST("/v1/admin/session", func(c *gin.Context) {
@@ -162,14 +195,15 @@ func NewGinServer(carto *client.CartographerClient, o *config.WebConfig, archive
 	g.DELETE("/v1/access/services/:id", access.requireAccessAdmin(), access.deleteAccessService)
 	g.POST("/v1/access/services/:id/keys", access.requireAccessAdmin(), access.issueAccessServiceKey)
 	g.DELETE("/v1/access/services/:id/keys/:keyId", access.requireAccessAdmin(), access.revokeAccessServiceKey)
+	g.PUT("/v1/access/grants", access.requireAccessAdmin(), access.updateNamespaceGrants)
 	g.POST("/v1/access/grants", access.requireAccessAdmin(), access.addAccessGrant)
 	g.DELETE("/v1/access/grants", access.requireAccessAdmin(), access.deleteAccessGrant)
 	g.POST("/v1/access/keys", access.requireSignedIn(), access.issueAccessKey)
 	g.DELETE("/v1/access/keys/:id", access.requireSignedIn(), access.revokeAccessKey)
-	g.GET("/v1/admin/templates", getTemplatesFunc(carto))
+	g.GET("/v1/admin/templates", access.requireDataReader(false), getTemplatesFunc(carto))
 	g.POST("/v1/admin/templates", access.requireTemplateWriter(), postTemplatesFunc(carto))
 	g.DELETE("/v1/admin/templates/:id", access.requireTemplateWriter(), deleteTemplatesFunc(carto))
-	g.GET("/v1/about", aboutFunc(o.SiteName))
+	g.GET("/v1/about", access.requireDataReader(false), aboutFunc(o.SiteName))
 
 	// HTML Endpoints
 	g.GET("/", reactDesktopPageFunc(o.SiteName))

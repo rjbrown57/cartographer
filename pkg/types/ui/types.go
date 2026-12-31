@@ -23,6 +23,8 @@ type CartographerUI struct {
 
 // NewCartographerUI connects the UI client and archive service to the HTTP router.
 func NewCartographerUI(o *config.ServerConfig, carto *client.CartographerClient, archives ...backend.ArchiveService) *CartographerUI {
+	// Both listeners use the instance-wide read policy.
+	o.WebConfig.Auth.DisableReadAuth = o.Auth.DisableReadAuth
 	c := CartographerUI{
 		Client:   carto,
 		Server:   NewGinServer(carto, &o.WebConfig, archives...),

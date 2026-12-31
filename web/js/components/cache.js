@@ -2,6 +2,14 @@ const CACHE_TTL_MS = 480 * 60 * 1000;
 const CACHE_STORAGE_KEY = 'cartographer_cache';
 const CACHE_ENABLED_STORAGE_KEY = 'cartographer_note_cache_enabled';
 const mainDataCache = new Map();
+let privateReads = true;
+export function setPrivateReadMode(required) {
+    if (required)
+        invalidateCache();
+    privateReads = required;
+    if (!required)
+        loadCacheFromStorage();
+}
 function loadCacheFromStorage() {
     if (!isNoteCacheEnabled()) {
         invalidateCache();
@@ -32,7 +40,6 @@ function saveCacheToStorage() {
         console.error('Error saving cache to localStorage:', err);
     }
 }
-loadCacheFromStorage();
 export function isCacheValid(cache) {
     if (!cache) {
         console.log('Cache entry not found');
@@ -51,7 +58,7 @@ export function setNoteCacheEnabled(enabled) {
     }
 }
 export function getCacheEntry(queryPath) {
-    if (!isNoteCacheEnabled()) {
+    if (privateReads || !isNoteCacheEnabled()) {
         return undefined;
     }
     let cachedEntry = mainDataCache.get(queryPath);
@@ -73,7 +80,7 @@ export function getCacheEntry(queryPath) {
     return cachedEntry;
 }
 export function setCacheEntry(queryPath, data) {
-    if (!isNoteCacheEnabled()) {
+    if (privateReads || !isNoteCacheEnabled()) {
         return;
     }
     const cacheEntry = {

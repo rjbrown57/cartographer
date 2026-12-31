@@ -29,6 +29,7 @@ type WebConfig struct {
 type AuthConfig struct {
 	AdminToken      string `yaml:"adminToken,omitempty"`
 	DisableGRPCAuth bool   `yaml:"disableGrpcAuth,omitempty"`
+	DisableReadAuth bool   `yaml:"disableReadAuth,omitempty"`
 }
 
 type TLSConfig struct {

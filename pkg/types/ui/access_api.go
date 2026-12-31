@@ -3,14 +3,12 @@ package ui
 import (
 	"errors"
 	"net/http"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	proto "github.com/rjbrown57/cartographer/pkg/proto/cartographer/v1"
 )
 
 type accessUserRequest struct {
@@ -80,26 +78,34 @@ func currentActor(c *gin.Context) accessPrincipal {
 func (a *accessManager) sessionResponse(actor *accessPrincipal) accessSessionResponse {
 	a.store.mu.RLock()
 	defer a.store.mu.RUnlock()
-	response := accessSessionResponse{Admin: actor != nil && actor.Admin, Configured: a.legacy.configured() || len(a.store.state.Users) > 0, Bootstrap: len(a.store.state.Users) == 0 && a.legacy.configured(), WriterNamespaces: []string{}, WriterPatterns: []string{}}
+	response := accessSessionResponse{ReadAuthRequired: !a.disableReadAuth, Admin: actor != nil && actor.Admin, Configured: a.legacy.configured() || len(a.store.state.Users) > 0, Bootstrap: len(a.store.state.Users) == 0 && a.legacy.configured(), PublicReaderNamespaces: []string{}, ReaderNamespaces: []string{}, WriterNamespaces: []string{}}
+	for _, grant := range a.store.state.Grants {
+		if grant.OwnerType == anonymousOwner && grant.OwnerID == anonymousOwner && grant.Role == grantReader {
+			response.PublicReaderNamespaces = append(response.PublicReaderNamespaces, grant.Namespace)
+		}
+	}
+	slices.Sort(response.PublicReaderNamespaces)
+	response.AnonymousReadAvailable = len(response.PublicReaderNamespaces) > 0
 	if actor == nil {
 		return response
 	}
+	response.CanCreateNamespace = actor.Admin
 	if actor.Type == "user" {
 		user := a.store.state.Users[actor.ID].accessUser
 		response.User = &user
-		response.CanCreateNamespace = true
 	}
 	for _, grant := range a.store.state.Grants {
 		if grant.OwnerType == actor.Type && grant.OwnerID == actor.ID {
-			if !grant.Regex {
+			if grantAllowsWrite(grant) {
 				response.WriterNamespaces = append(response.WriterNamespaces, grant.Namespace)
-			} else {
-				response.WriterPatterns = append(response.WriterPatterns, grant.Namespace)
+			} else if grant.Role == grantReader {
+				response.ReaderNamespaces = append(response.ReaderNamespaces, grant.Namespace)
 			}
 		}
 	}
+	slices.Sort(response.ReaderNamespaces)
 	slices.Sort(response.WriterNamespaces)
-	response.CanManageTemplates = actor.Admin || actor.Type == "user" && (len(response.WriterNamespaces) > 0 || len(response.WriterPatterns) > 0)
+	response.CanManageTemplates = actor.Admin || actor.Type == "user" && len(response.WriterNamespaces) > 0
 	return response
 }
 
@@ -287,9 +293,9 @@ func (a *accessManager) getAccessState(c *gin.Context) {
 			}
 		})
 		owned := make(map[string]accessNamespace)
-		for name, namespace := range a.store.state.Namespaces {
-			if namespace.CreatorID == actor.ID {
-				owned[name] = namespace
+		for name := range a.store.state.Namespaces {
+			if a.disableReadAuth || canReadNamespace(a.store.state.Grants, actor.Type, actor.ID, actor.Admin, name) {
+				owned[name] = accessNamespace{Name: name}
 			}
 		}
 		response["namespaces"] = owned
@@ -515,43 +521,42 @@ func (a *accessManager) resetAccessPassword(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
-// addAccessGrant gives one existing user an exact or regex namespace writer grant.
+// addAccessGrant gives one principal an explicit grant (and provisions the namespace if new).
 func (a *accessManager) addAccessGrant(c *gin.Context) {
 	actor := currentActor(c)
-	var grant accessGrant
-	if err := c.ShouldBindJSON(&grant); err != nil {
+	var request struct {
+		accessGrant
+		Regex bool `json:"regex"`
+	}
+	if err := c.ShouldBindJSON(&request); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid grant"})
 		return
 	}
-	if grant.Regex {
-		if len(grant.Namespace) > 256 {
-			c.JSON(http.StatusBadRequest, gin.H{"message": "Pattern is too long"})
-			return
-		}
-		if _, err := regexp.Compile("^(?:" + grant.Namespace + ")$"); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid regular expression"})
-			return
-		}
-	} else {
-		namespace, err := proto.GetNamespace(grant.Namespace)
-		if err != nil || namespace == adminNamespace || namespace != grant.Namespace {
-			c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid namespace"})
-			return
-		}
+	grant := request.accessGrant
+	role, ok := normalizeGrantRole(grant.Role)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid grant role"})
+		return
+	}
+	grant.Role = role
+	if request.Regex || !validAccessNamespace(grant.Namespace) {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "An explicit namespace name is required; regex grants are no longer supported"})
+		return
 	}
 	err := a.store.mutateAccessState(func(state *accessState) error {
-		if grant.OwnerType != "user" && grant.OwnerType != "service" {
-			return errAccessForbidden
+		if err := validateGrantOwner(state, grant.OwnerType, grant.OwnerID, grant.Role); err != nil {
+			return err
 		}
-		if grant.OwnerType == "user" {
-			if _, ok := state.Users[grant.OwnerID]; !ok {
-				return errAccessNotFound
-			}
-		} else if _, ok := state.Services[grant.OwnerID]; !ok {
-			return errAccessNotFound
-		}
-		if slices.Contains(state.Grants, grant) {
+		if slices.ContainsFunc(state.Grants, func(existing accessGrant) bool {
+			normalized, ok := normalizeGrantRole(existing.Role)
+			existing.Role = normalized
+			return ok && existing == grant
+		}) {
 			return errAccessConflict
+		}
+		if _, exists := state.Namespaces[grant.Namespace]; !exists {
+			state.Namespaces[grant.Namespace] = accessNamespace{Name: grant.Namespace, CreatorID: actor.ID}
+			appendAudit(state, actor, "namespace.create", grant.Namespace, grant.Namespace)
 		}
 		state.Grants = append(state.Grants, grant)
 		appendAudit(state, actor, "grant.add", grant.Namespace, grant.OwnerID)
@@ -568,11 +573,20 @@ func (a *accessManager) addAccessGrant(c *gin.Context) {
 func (a *accessManager) deleteAccessGrant(c *gin.Context) {
 	actor := currentActor(c)
 	ownerType, ownerID, namespace := c.Query("ownerType"), c.Query("ownerId"), c.Query("namespace")
-	regex := c.Query("regex") == "true"
+	if c.Query("regex") == "true" || !validAccessNamespace(namespace) {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "An explicit namespace name is required"})
+		return
+	}
+	role, ok := normalizeGrantRole(c.Query("role"))
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid grant role"})
+		return
+	}
 	err := a.store.mutateAccessState(func(state *accessState) error {
 		before := len(state.Grants)
 		state.Grants = slices.DeleteFunc(state.Grants, func(grant accessGrant) bool {
-			return grant.OwnerType == ownerType && grant.OwnerID == ownerID && grant.Namespace == namespace && grant.Regex == regex
+			normalized, valid := normalizeGrantRole(grant.Role)
+			return valid && grant.OwnerType == ownerType && grant.OwnerID == ownerID && grant.Namespace == namespace && normalized == role
 		})
 		if len(state.Grants) == before {
 			return errAccessNotFound

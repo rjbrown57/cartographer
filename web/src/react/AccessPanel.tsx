@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { Alert, Box, Button, Checkbox, Divider, FormControl, FormLabel, Input, Sheet, Stack, Typography } from '@mui/joy';
-import { GetAdminSession, GetNamespaceWritePermission, RequestJSON, type AccessUser, type AdminSession } from './api.js';
+import { GetAdminSession, RequestJSON, SessionChangedEvent, type AccessUser, type AdminSession } from './api.js';
 
-type Grant = { ownerType: 'user' | 'service'; ownerId: string; namespace: string; regex?: boolean };
+type Grant = { ownerType: 'user' | 'service' | 'anonymous'; ownerId: string; namespace: string; role?: "reader" | "writer" };
 type Key = { id: string; ownerType: string; ownerId: string; name: string; createdAt: string; expiresAt?: string };
 type Service = { id: string; name: string; createdAt: string; disabled?: boolean };
 type Audit = { id: string; time: string; actorName: string; operation: string; namespace?: string; target?: string };
 type AccessState = { users?: AccessUser[]; services?: Service[]; grants: Grant[]; keys: Key[]; namespaces?: Record<string, { name: string; creatorId: string }>; audit?: Audit[] };
+type Permission = "none" | "reader" | "writer";
 const emptyState: AccessState = { grants: [], keys: [] };
 const namespacePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
@@ -16,7 +17,6 @@ function Expiry(value: string): string | undefined { return value ? new Date(val
 // AccessPanel owns all browser controls for HTTP accounts, grants, and API keys.
 export function AccessPanel({ session, onSessionChange, onNamespaceChange }: { session: AdminSession; onSessionChange: (next: AdminSession) => void; onNamespaceChange: () => void }): React.JSX.Element {
   const [state, setState] = useState<AccessState>(emptyState);
-  const [writableNamespaces, setWritableNamespaces] = useState<Record<string, boolean>>({});
   const [status, setStatus] = useState('');
   const [secret, setSecret] = useState('');
   const [username, setUsername] = useState('');
@@ -29,8 +29,8 @@ export function AccessPanel({ session, onSessionChange, onNamespaceChange }: { s
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [grantOwner, setGrantOwner] = useState('');
-  const [grantNamespace, setGrantNamespace] = useState('');
-  const [grantRegex, setGrantRegex] = useState(false);
+  const [grantChanges, setGrantChanges] = useState<Record<string, Permission>>({});
+  const [savingGrants, setSavingGrants] = useState(false);
   const [newNamespace, setNewNamespace] = useState('');
   const [keyName, setKeyName] = useState('');
   const [keyExpiry, setKeyExpiry] = useState('');
@@ -54,15 +54,6 @@ export function AccessPanel({ session, onSessionChange, onNamespaceChange }: { s
 
   useEffect(() => { void Refresh(); }, [session.user?.id, session.admin]);
 
-  useEffect(() => {
-    let active = true;
-    const names = Object.entries(state.namespaces || {}).filter(([, value]) => value.creatorId === session.user?.id).map(([name]) => name);
-    void Promise.all(names.map(async name => [name, await GetNamespaceWritePermission(name)] as const)).then(entries => {
-      if (active) setWritableNamespaces(Object.fromEntries(entries));
-    }).catch(() => { if (active) setWritableNamespaces({}); });
-    return () => { active = false; };
-  }, [state.namespaces, session.user?.id]);
-
   // Submit handles a protected mutation and reloads the access lists.
   async function Submit(path: string, method: string, payload: unknown, message: string): Promise<boolean> {
     try {
@@ -72,6 +63,7 @@ export function AccessPanel({ session, onSessionChange, onNamespaceChange }: { s
     try {
       const next = await GetAdminSession();
       onSessionChange(next);
+      window.dispatchEvent(new window.CustomEvent(SessionChangedEvent, { detail: next }));
       if (next.user) await Refresh(); else setState(emptyState);
     } catch { setStatus(`${message} Refresh the page to update access controls.`); }
     return true;
@@ -121,11 +113,39 @@ export function AccessPanel({ session, onSessionChange, onNamespaceChange }: { s
     if (await Submit(`/v1/access/users/${user.id}`, 'PATCH', { name: editName, email: editEmail, admin: user.admin }, 'User updated.')) setEditFor('');
   }
 
-  // AddGrant gives one user an exact or regex namespace writer grant.
-  async function AddGrant(event: React.FormEvent): Promise<void> {
-    event.preventDefault();
+  function ExistingPermission(name: string): Permission {
     const [ownerType, ownerId] = grantOwner.split(':', 2);
-    if (await Submit('/v1/access/grants', 'POST', { ownerType, ownerId, namespace: grantNamespace, regex: grantRegex }, 'Writer grant added.')) setGrantNamespace('');
+    const grants = state.grants.filter(grant => grant.ownerType === ownerType && grant.ownerId === ownerId && grant.namespace === name);
+    return grants.some(grant => !grant.role || grant.role === 'writer') ? 'writer' : grants.some(grant => grant.role === 'reader') ? 'reader' : 'none';
+  }
+
+  function ChangePermission(name: string, role: Permission): void {
+    setGrantChanges(current => {
+      const next = { ...current };
+      if (role === ExistingPermission(name)) delete next[name]; else next[name] = role;
+      return next;
+    });
+  }
+
+  // Save only modified rows, atomically, without changing any other grants.
+  async function SaveGrants(event: React.FormEvent): Promise<void> {
+    event.preventDefault();
+    if (savingGrants || !grantOwner || !Object.keys(grantChanges).length) return;
+    const [ownerType, ownerId] = grantOwner.split(':', 2);
+    setSavingGrants(true);
+    try {
+      if (await Submit('/v1/access/grants', 'PUT', { ownerType, ownerId, permissions: grantChanges }, 'Namespace permissions saved.')) {
+        setGrantChanges({});
+        onNamespaceChange();
+      }
+    } finally { setSavingGrants(false); }
+  }
+
+  async function CreateNamespace(): Promise<void> {
+    if (await Submit('/v1/admin/namespaces', 'POST', { namespace: newNamespace }, 'Namespace created.')) {
+      setNewNamespace('');
+      onNamespaceChange();
+    }
   }
 
   // CreateService adds a machine principal managed by the instance administrator.
@@ -154,7 +174,7 @@ export function AccessPanel({ session, onSessionChange, onNamespaceChange }: { s
 
   const users = state.users || [];
   const services = state.services || [];
-  const ownerName = (id: string, type = 'user') => type === 'service' ? services.find(service => service.id === id)?.name || 'Deleted service' : users.find(user => user.id === id)?.username || 'Deleted user';
+  const ownerName = (id: string, type = 'user') => type === 'anonymous' ? "Anonymous (public)" : type === 'service' ? services.find(service => service.id === id)?.name || 'Deleted service' : users.find(user => user.id === id)?.username || 'Deleted user';
 
   const section = { p: 2, borderRadius: 'md', borderColor: 'divider', '& summary': { cursor: 'pointer', listStyle: 'none', fontWeight: 700, fontSize: '1rem' }, '& summary::-webkit-details-marker': { display: 'none' } } as const;
 
@@ -171,9 +191,16 @@ export function AccessPanel({ session, onSessionChange, onNamespaceChange }: { s
       <Box component="form" onSubmit={event => void IssueKey(event)}><Stack spacing={1}><FormControl><FormLabel>Key name</FormLabel><Input value={keyName} onChange={event => setKeyName(event.target.value)} required /></FormControl><FormControl><FormLabel>Expires (optional)</FormLabel><Input type="datetime-local" value={keyExpiry} onChange={event => setKeyExpiry(event.target.value)} /></FormControl><Button type="submit" sx={{ alignSelf: 'flex-start' }}>Issue key</Button></Stack></Box>
       <Stack spacing={0.75}>{state.keys.map(key => <Sheet key={key.id} variant="outlined" sx={{ p: 1, borderRadius: 'sm' }}><Stack direction="row" alignItems="center" spacing={1}><Box sx={{ flex: 1 }}><Typography level="title-sm">{key.name}</Typography><Typography level="body-xs">{key.ownerId === session.user?.id ? 'Personal' : ownerName(key.ownerId)}{key.expiresAt ? ` · Expires ${new Date(key.expiresAt).toLocaleDateString()}` : ''}</Typography></Box><Button size="sm" color="danger" variant="plain" onClick={() => void Submit(`/v1/access/keys/${key.id}`, 'DELETE', undefined, 'Key revoked.')}>Revoke</Button></Stack></Sheet>)}</Stack>
       </Stack></Sheet>
-      <Sheet component="details" variant="outlined" sx={section}><Typography component="summary">Writer access</Typography><Stack spacing={2} sx={{ mt: 2 }}><Typography level="body-sm">{session.admin ? 'Instance admins can write in every namespace.' : session.writerNamespaces.length || session.writerPatterns.length ? [...session.writerNamespaces, ...session.writerPatterns.map(value => `${value} (regex)`)].join(', ') : 'No namespace grants yet. You can create a new namespace below.'}</Typography>
-      <Typography level="title-lg">Create namespace</Typography><Stack direction="row" spacing={1}><Input aria-label="New namespace" placeholder="Namespace name" value={newNamespace} onChange={event => setNewNamespace(event.target.value)} sx={{ flex: 1 }} /><Button disabled={!namespacePattern.test(newNamespace)} onClick={() => location.assign(`/note?mode=create&namespace=${encodeURIComponent(newNamespace)}`)}>Continue to note</Button></Stack>
-      {Object.entries(state.namespaces || {}).filter(([, value]) => value.creatorId === session.user?.id && writableNamespaces[value.name]).length > 0 && <Stack spacing={0.75}><Typography level="title-md">My namespaces</Typography>{Object.entries(state.namespaces || {}).filter(([, value]) => value.creatorId === session.user?.id && writableNamespaces[value.name]).map(([name]) => <Sheet key={name} variant="outlined" sx={{ p: 1, borderRadius: 'sm' }}><Stack direction="row" alignItems="center"><Typography sx={{ flex: 1 }}>{name}</Typography><Button size="sm" color="danger" variant="plain" onClick={() => { if (confirm(`Delete namespace ${name} and all its notes?`)) void Submit(`/v1/admin/namespaces/${encodeURIComponent(name)}`, 'DELETE', undefined, 'Namespace deleted.').then(ok => { if (ok) onNamespaceChange(); }); }}>Delete namespace</Button></Stack></Sheet>)}</Stack>}
+      <Sheet component="details" variant="outlined" sx={section}><Typography component="summary">Namespace access</Typography><Stack spacing={2} sx={{ mt: 2 }}><Typography level="body-sm">{session.admin ? 'Instance admins can read and write every namespace.' : <>
+          Reader: {session.readAuthRequired === false ? 'All namespaces (public reads)' : (session.readerNamespaces || []).join(', ') || 'No explicit reader grants'}<br />
+          Writer (includes read): {session.writerNamespaces.join(', ') || 'No writer grants'}
+        </>}</Typography>
+      {session.admin && <>
+        <Typography level="title-lg">Create namespace</Typography>
+        <Stack direction="row" spacing={1}><Input aria-label="New namespace" placeholder="Namespace name" value={newNamespace} onChange={event => setNewNamespace(event.target.value)} sx={{ flex: 1 }} /><Button disabled={!namespacePattern.test(newNamespace) || newNamespace === 'cartographer-admin'} onClick={() => void CreateNamespace()}>Create namespace</Button></Stack>
+        <Typography level="title-md">Known namespaces</Typography>
+        {Object.keys(state.namespaces || {}).sort().map(name => <Sheet key={name} variant="outlined" sx={{ p: 1, borderRadius: 'sm' }}><Stack direction="row" alignItems="center"><Typography sx={{ flex: 1 }}>{name}</Typography><Button size="sm" color="danger" variant="plain" onClick={() => { if (confirm(`Delete namespace ${name}, its permissions and all its notes?`)) void Submit(`/v1/admin/namespaces/${encodeURIComponent(name)}`, 'DELETE', undefined, 'Namespace deleted.').then(ok => { if (ok) { setGrantChanges({}); onNamespaceChange(); } }); }}>Delete namespace</Button></Stack></Sheet>)}
+      </>}
       </Stack></Sheet>
       {session.admin && <>
         <Sheet component="details" variant="outlined" sx={section}><Typography component="summary">Service principals</Typography><Stack spacing={2} sx={{ mt: 2 }}>
@@ -188,16 +215,22 @@ export function AccessPanel({ session, onSessionChange, onNamespaceChange }: { s
         <Typography level="title-md">Manage users</Typography>
         <Stack spacing={1.5}>{users.map(user => <Sheet key={user.id} variant="outlined" sx={{ p: 2, borderRadius: 'sm' }}><Stack direction={{ xs: 'column', sm: 'row' }} alignItems={{ sm: 'center' }} spacing={1}><Box sx={{ flex: 1 }}><Typography level="title-sm">{user.name} (@{user.username})</Typography><Typography level="body-xs">{user.admin ? 'Instance admin' : 'User'}{user.passwordExpiresAt ? ` · Password expires ${new Date(user.passwordExpiresAt).toLocaleString()}` : ''}</Typography></Box><Button size="sm" variant="outlined" onClick={() => void Submit(`/v1/access/users/${user.id}`, 'PATCH', { name: user.name, email: user.email || '', admin: !user.admin }, user.admin ? 'Admin role removed.' : 'Admin role added.')}>{user.admin ? 'Demote' : 'Promote'}</Button><Button size="sm" variant="outlined" onClick={() => { setEditFor(user.id); setEditName(user.name); setEditEmail(user.email || ""); }}>Edit</Button><Button size="sm" variant="outlined" onClick={() => setResetFor(user.id)}>Reset password</Button><Button size="sm" variant="outlined" onClick={() => { if (confirm(`Revoke all API keys for ${user.username}?`)) void Submit(`/v1/access/users/${user.id}/keys`, 'DELETE', undefined, 'Keys revoked.'); }}>Revoke keys</Button><Button size="sm" color="danger" variant="plain" onClick={() => { if (confirm(`Delete ${user.username}?`)) void Submit(`/v1/access/users/${user.id}`, 'DELETE', undefined, 'User deleted.'); }}>Delete</Button></Stack>{editFor === user.id && <Box component="form" onSubmit={event => void EditUser(event, user)} sx={{ mt: 1 }}><Stack spacing={1}><Input aria-label={`Name for ${user.username}`} value={editName} onChange={event => setEditName(event.target.value)} /><Input type="email" aria-label={`Email for ${user.username}`} value={editEmail} onChange={event => setEditEmail(event.target.value)} /><Button type="submit" size="sm">Save user</Button></Stack></Box>}{resetFor === user.id && <Box component="form" onSubmit={event => { event.preventDefault(); void Submit(`/v1/access/users/${user.id}/password`, 'POST', { password: resetPassword, passwordExpiresAt: Expiry(resetUntil) }, 'Password reset.').then(ok => { if (ok) { setResetFor(''); setResetPassword(''); setResetUntil(''); } }); }} sx={{ mt: 1 }}><Stack spacing={1}><Input type="password" placeholder="New password (12+ characters)" aria-label={`New password for ${user.username}`} value={resetPassword} onChange={event => setResetPassword(event.target.value)} required /><FormControl><FormLabel>Expires (optional)</FormLabel><Input type="datetime-local" value={resetUntil} onChange={event => setResetUntil(event.target.value)} /></FormControl><Button type="submit" size="sm">Save new password</Button></Stack></Box>}</Sheet>)}</Stack>
         </Stack></Sheet>
-        <Sheet component="details" variant="outlined" sx={section}><Typography component="summary">Namespace writer grants</Typography><Stack spacing={2} sx={{ mt: 2 }}>
-        <Box component="form" onSubmit={event => void AddGrant(event)}>
+        <Sheet component="details" variant="outlined" sx={section}><Typography component="summary">Namespace grants</Typography><Stack spacing={2} sx={{ mt: 2 }}>
+        <Box component="form" onSubmit={event => void SaveGrants(event)}>
           <Stack spacing={1}>
-            <FormControl><FormLabel>User or service</FormLabel><select aria-label="Grant owner" value={grantOwner} onChange={event => setGrantOwner(event.target.value)} required><option value="">Choose owner</option><optgroup label="Users">{users.map(user => <option key={user.id} value={`user:${user.id}`}>{user.username}</option>)}</optgroup><optgroup label="Services">{services.map(service => <option key={service.id} value={`service:${service.id}`}>{service.name}</option>)}</optgroup></select></FormControl>
-            <FormControl><FormLabel>{grantRegex ? 'Namespace pattern' : 'Namespace'}</FormLabel><Input aria-label="Grant namespace" placeholder={grantRegex ? 'team-.*' : 'team'} value={grantNamespace} onChange={event => setGrantNamespace(event.target.value)} required /></FormControl>
-            <Checkbox label="Regular expression (matches the whole namespace)" checked={grantRegex} onChange={event => setGrantRegex(event.target.checked)} />
-            <Button type="submit" sx={{ alignSelf: 'flex-start' }}>Grant writer</Button>
+            <FormControl><FormLabel>User, service or anonymous</FormLabel><select aria-label="Grant owner" value={grantOwner} disabled={savingGrants} onChange={event => { setGrantOwner(event.target.value); setGrantChanges({}); }} required><option value="">Choose owner</option><option value="anonymous:anonymous">Anonymous (public read access)</option><optgroup label="Users">{users.filter(user => !user.admin).map(user => <option key={user.id} value={`user:${user.id}`}>{user.username}</option>)}</optgroup><optgroup label="Services">{services.map(service => <option key={service.id} value={`service:${service.id}`}>{service.name}</option>)}</optgroup></select></FormControl>
+            <Typography level="body-sm">Select the namespaces this principal can access. Writer includes read access. Administrators already have full access.</Typography>
+            {grantOwner === "anonymous:anonymous" && <Alert color="warning">Checked namespaces become readable without signing in. Anonymous callers cannot write.</Alert>}
+            {grantOwner && (Object.keys(state.namespaces || {}).length ? <Box component="table" sx={{ width: '100%', borderCollapse: 'collapse', '& th, & td': { textAlign: 'left', p: 1, borderBottom: '1px solid', borderColor: 'divider' } }}>
+              <thead><tr><th>Namespace</th><th>Reader</th>{grantOwner !== 'anonymous:anonymous' && <th>Writer</th>}</tr></thead>
+              <tbody>{Object.keys(state.namespaces || {}).sort().map(name => {
+                const role = grantChanges[name] ?? ExistingPermission(name);
+                return <tr key={name}><td>{name}</td><td><Checkbox slotProps={{ input: { 'aria-label': `Reader access to ${name}` } }} checked={role !== 'none'} disabled={savingGrants || role === 'writer'} onChange={event => ChangePermission(name, event.target.checked ? 'reader' : 'none')} /></td>{grantOwner !== 'anonymous:anonymous' && <td><Checkbox slotProps={{ input: { 'aria-label': `Writer access to ${name}` } }} checked={role === 'writer'} disabled={savingGrants} onChange={event => ChangePermission(name, event.target.checked ? 'writer' : 'reader')} /></td>}</tr>;
+              })}</tbody>
+            </Box> : <Typography level="body-sm">Create a namespace in Namespace access first.</Typography>)}
+            <Button type="submit" disabled={savingGrants || !grantOwner || !Object.keys(grantChanges).length} sx={{ alignSelf: 'flex-start' }}>Save permissions</Button>
           </Stack>
         </Box>
-        <Stack spacing={0.75}>{state.grants.map(grant => <Sheet key={`${grant.ownerType}:${grant.ownerId}:${grant.namespace}:${grant.regex || false}`} variant="outlined" sx={{ p: 1.5, borderRadius: 'sm' }}><Stack direction="row" alignItems="center"><Typography sx={{ flex: 1 }}>{ownerName(grant.ownerId, grant.ownerType)} · {grant.namespace}{grant.regex ? ' (regex)' : ''}</Typography><Button size="sm" color="danger" variant="plain" onClick={() => void Submit(`/v1/access/grants?${new URLSearchParams({ ownerType: grant.ownerType, ownerId: grant.ownerId, namespace: grant.namespace, regex: String(Boolean(grant.regex)) })}`, 'DELETE', undefined, 'Grant removed.')}>Remove</Button></Stack></Sheet>)}</Stack>
         </Stack></Sheet>
         <Sheet component="details" variant="outlined" sx={section}><Typography component="summary">Recent access activity</Typography><Stack spacing={0.5} sx={{ mt: 1 }}>{(state.audit || []).slice().reverse().map(event => <Typography key={event.id} level="body-sm">{new Date(event.time).toLocaleString()} · {event.actorName} · {event.operation}{event.namespace ? ` · ${event.namespace}` : ''}</Typography>)}</Stack></Sheet>
       </>}

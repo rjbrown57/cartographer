@@ -136,14 +136,21 @@ func NewCartographerServer(o *CartographerServerOptions) *CartographerServer {
 
 	internalToken := uuid.NewString()
 	serverOptions := []grpc.ServerOption{}
+	// Keep the one access store even when the public gRPC bypass is enabled.
+	c.authorizer, err = ui.NewGRPCAuthorizer(&conf.ServerConfig, c.AccessDB(), internalToken)
+	if err != nil {
+		log.Fatalf("Unable to load access state: %s", err)
+	}
+	if conf.ServerConfig.Auth.DisableReadAuth {
+		log.Warnf("Data read authentication is disabled; all data is publicly readable")
+	}
 	if conf.ServerConfig.Auth.DisableGRPCAuth {
 		log.Warnf("gRPC authentication is disabled; use this setting only on a trusted local instance")
 	} else {
-		c.authorizer, err = ui.NewGRPCAuthorizer(&conf.ServerConfig, c.AccessDB(), internalToken)
-		if err != nil {
-			log.Fatalf("Unable to load gRPC access state: %s", err)
+		serverOptions = append(serverOptions, grpc.UnaryInterceptor(grpcAuthInterceptor(c.authorizer, conf.ServerConfig.Auth.DisableReadAuth)))
+		if !conf.ServerConfig.Auth.DisableReadAuth {
+			serverOptions = append(serverOptions, grpc.StreamInterceptor(grpcReadStreamInterceptor(c.authorizer)))
 		}
-		serverOptions = append(serverOptions, grpc.UnaryInterceptor(grpcAuthInterceptor(c.authorizer)))
 	}
 	// Start the private HTTP transport before adding TLS to the public listener.
 	c.internalGRPC, err = newInternalGRPCTransport(&c, internalToken, serverOptions...)

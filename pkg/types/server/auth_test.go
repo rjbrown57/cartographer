@@ -46,7 +46,7 @@ func TestSharedAccessStateKeepsRevocationAndAudit(t *testing.T) {
 		return next(ctx, req)
 	}
 	lis := bufconn.Listen(1 << 20)
-	grpcServer := grpc.NewServer(grpc.ChainUnaryInterceptor(grpcAuthInterceptor(c.authorizer), block))
+	grpcServer := grpc.NewServer(grpc.ChainUnaryInterceptor(grpcAuthInterceptor(c.authorizer, false), block))
 	proto.RegisterCartographerServer(grpcServer, c)
 	go func() { _ = grpcServer.Serve(lis) }()
 	t.Cleanup(func() { grpcServer.Stop(); _ = lis.Close() })

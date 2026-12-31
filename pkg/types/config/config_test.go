@@ -113,6 +113,7 @@ apiVersion: v1beta
 cartographer:
   auth:
     disableGrpcAuth: true
+    disableReadAuth: true
 `
 	if _, err := configFile.Write([]byte(testConfig)); err != nil {
 		t.Fatalf("Failed to write temp config: %s", err)
@@ -125,5 +126,8 @@ cartographer:
 	c := NewCartographerConfig(configFile.Name())
 	if !c.ServerConfig.Auth.DisableGRPCAuth {
 		t.Fatal("expected gRPC authentication to be disabled")
+	}
+	if !c.ServerConfig.Auth.DisableReadAuth {
+		t.Fatal("expected read authentication to be disabled")
 	}
 }

@@ -3,8 +3,8 @@ import test from 'node:test';
 import { Window } from 'happy-dom';
 import { setTimeout as delay } from 'node:timers/promises';
 
-// Exercise the bundled note editor and mock the server granting namespace access on first save.
-test('a creator can continue editing and save again in the newly created namespace', async () => {
+// Exercise the bundled note editor and mock an administrator provisioning a namespace on first save.
+test('an administrator can continue editing and save again in the newly created namespace', async () => {
     const window = new Window({ url: 'http://cartographer.test/note?mode=create&namespace=team-new' });
     const globals = ['window', 'document', 'navigator', 'location', 'history', 'localStorage',
         'HTMLElement', 'HTMLCanvasElement', 'HTMLImageElement', 'Image', 'Element', 'Node', 'DocumentFragment', 'Event', 'MouseEvent', 'KeyboardEvent',
@@ -19,9 +19,9 @@ test('a creator can continue editing and save again in the newly created namespa
     document.body.innerHTML = '<div id="react-note-root"></div>';
     localStorage.setItem('cartographer_note_editor_mode', 'preview');
 
-    const writer = { configured: true, admin: false, bootstrap: false,
-        user: { id: 'writer', name: 'Writer', username: 'writer', admin: false },
-        writerNamespaces: [], writerPatterns: [], canCreateNamespace: true, canManageTemplates: false };
+    const writer = { readAuthRequired: false, configured: true, admin: true, bootstrap: false,
+        user: { id: 'writer', name: 'Writer', username: 'writer', admin: true },
+        writerNamespaces: [], canCreateNamespace: true, canManageTemplates: false };
     let saves = 0;
     let latest;
     let checksBeforeSave = 0;
@@ -69,7 +69,7 @@ test('a creator can continue editing and save again in the newly created namespa
 
     try {
         await import('../js/react/note.js');
-        await waitFor(() => form() && title() && checksBeforeSave > 0, 'Creator can open editor in unowned namespace');
+        await waitFor(() => form() && title() && checksBeforeSave > 0, 'Administrator can open editor in a new namespace');
         fill(title(), 'First note');
         const template = [...document.querySelectorAll('button')].find(button => button.textContent.includes('Choose a template'));
         assert.ok(template, 'Template selector available');
@@ -81,10 +81,10 @@ test('a creator can continue editing and save again in the newly created namespa
         form().requestSubmit();
         await waitFor(() => saves === 1 && new URL(location.href).searchParams.get('mode') === 'edit', 'First note saved');
         const firstID = latest.id;
-        await waitFor(() => find('Save note') && form(), 'The server grant keeps edit actions visible without a page reload');
+        await waitFor(() => find('Save note') && form(), 'Refreshed permission keeps edit actions visible without a page reload');
         assert.ok(checksAfterSave > 0, 'Permission is rechecked in the same namespace');
 
-        // A slow denial from the original, pre-creation check must not replace the new grant.
+        // A slow denial from the original, pre-creation check must not replace the updated permission.
         delayedChecks.forEach(resolve => resolve());
         await delay(50);
         assert.ok(find('Save note'), 'Old permission responses cannot hide the editor');

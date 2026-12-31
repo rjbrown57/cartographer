@@ -50,8 +50,7 @@ func TestGRPCAuthorizerReservedNamespace(t *testing.T) {
 		t.Fatalf("expected non-admin service principal, got %#v, %v", principal, ok)
 	}
 	for _, grant := range []accessGrant{
-		{OwnerType: "service", OwnerID: service.ID, Namespace: ".*", Regex: true},
-		{OwnerType: "service", OwnerID: service.ID, Namespace: adminNamespace, Regex: true},
+		{OwnerType: "service", OwnerID: service.ID, Namespace: ".*"},
 		{OwnerType: "service", OwnerID: service.ID, Namespace: adminNamespace},
 	} {
 		store.state.Grants = []accessGrant{grant}
@@ -59,13 +58,37 @@ func TestGRPCAuthorizerReservedNamespace(t *testing.T) {
 			t.Errorf("service grant %#v permitted a reserved namespace mutation", grant)
 		}
 	}
-	store.state.Grants = []accessGrant{{OwnerType: "service", OwnerID: service.ID, Namespace: ".*", Regex: true}}
-	if !authorizer.CanWrite(principal, "team") {
-		t.Fatal("expected broad grant to permit a normal namespace")
+	store.state.Grants = []accessGrant{{OwnerType: "service", OwnerID: service.ID, Namespace: ".*"}}
+	if authorizer.CanWrite(principal, "team") {
+		t.Fatal("wildcard strings must not authorize writes")
 	}
 
 	internal, ok := authorizer.Authenticate(internalToken)
 	if !ok || !internal.Admin || !authorizer.CanWrite(internal, adminNamespace) {
 		t.Fatal("internal HTTP principal must be able to manage templates")
+	}
+}
+
+func TestReaderAndAnonymousGrantPolicies(t *testing.T) {
+	grants := []accessGrant{
+		{OwnerType: "service", OwnerID: "s", Namespace: "team-a", Role: grantReader},
+		{OwnerType: "service", OwnerID: "s", Namespace: "legacy"},
+		{OwnerType: anonymousOwner, OwnerID: anonymousOwner, Namespace: "public-a", Role: grantReader},
+		{OwnerType: anonymousOwner, OwnerID: anonymousOwner, Namespace: ".*", Role: grantWriter},
+	}
+	if !canReadNamespace(grants, "service", "s", false, "team-a") || grantMatchesAny(grants, "service", "s", "team-a", true) {
+		t.Fatal("reader must not be writer")
+	}
+	if !grantMatchesAny(grants, "service", "s", "legacy", true) || !canReadNamespace(grants, "service", "s", false, "legacy") {
+		t.Fatal("legacy writer lost read/write")
+	}
+	if !canReadNamespace(grants, "user", "u", false, "public-a") || !canReadNamespace(grants, anonymousOwner, anonymousOwner, false, "public-a") {
+		t.Fatal("public grant inheritance")
+	}
+	if canReadNamespace(grants, anonymousOwner, anonymousOwner, false, "private") || canReadNamespace(grants, anonymousOwner, anonymousOwner, false, adminNamespace) {
+		t.Fatal("anonymous bypass")
+	}
+	if canReadNamespace(grants, "service", "s", false, "not-team-a") {
+		t.Fatal("namespace grants must match exactly")
 	}
 }

@@ -19,9 +19,6 @@ import (
 
 // Add writes notes into the live server, applying metadata defaults and indexing them.
 func (c *CartographerServer) Add(_ context.Context, in *proto.CartographerAddRequest) (*proto.CartographerAddResponse, error) {
-	c.archiveMu.RLock()
-	defer c.archiveMu.RUnlock()
-
 	// record the duration of the add operation
 	defer metrics.Metrics().RecordOperationDuration("add")()
 
@@ -33,6 +30,14 @@ func (c *CartographerServer) Add(_ context.Context, in *proto.CartographerAddReq
 	if err != nil {
 		return nil, err
 	}
+
+	if c.authorizer != nil && c.config.ServerConfig.Auth.DisableGRPCAuth {
+		if err := c.authorizer.RegisterNamespace(ns); err != nil {
+			return nil, err
+		}
+	}
+	c.archiveMu.RLock()
+	defer c.archiveMu.RUnlock()
 
 	newData := make(map[string]any, len(in.GetRequest().GetNotes()))
 	for index, requestedNote := range in.GetRequest().GetNotes() {
