@@ -9,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/rjbrown57/cartographer/pkg/types/authn"
 )
 
 type accessUserRequest struct {
@@ -193,15 +194,7 @@ func (a *accessManager) loginAccess(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid login payload"})
 		return
 	}
-	a.store.mu.RLock()
-	var user storedUser
-	for _, candidate := range a.store.state.Users {
-		if strings.EqualFold(candidate.Username, strings.TrimSpace(request.Username)) {
-			user = candidate
-			break
-		}
-	}
-	a.store.mu.RUnlock()
+	user := a.store.userByUsername(request.Username)
 	if user.ID == "" {
 		c.JSON(http.StatusUnauthorized, gin.H{"message": "Invalid username or password"})
 		return
@@ -211,7 +204,8 @@ func (a *accessManager) loginAccess(c *gin.Context) {
 		c.JSON(http.StatusTooManyRequests, gin.H{"message": "Too many sign-in attempts. Try again later."})
 		return
 	}
-	if !validPassword(user, request.Password, time.Now()) {
+	verified, verifyErr := a.authenticator.Authenticate(c.Request.Context(), authn.Credential{Kind: authn.Password, Subject: user.ID, Secret: request.Password})
+	if verifyErr != nil || verified.Type != authn.User || verified.ID != user.ID {
 		a.recordLoginAttempt(attemptKey, false)
 		c.JSON(http.StatusUnauthorized, gin.H{"message": "Invalid username or password"})
 		return
@@ -230,6 +224,7 @@ func (a *accessManager) loginAccess(c *gin.Context) {
 		now := time.Now().UTC()
 		pruneExpiredAccessSessions(state, now)
 		state.Sessions[credentialHash(token)] = accessSession{Hash: credentialHash(token), UserID: user.ID, CreatedAt: now}
+		user = current
 		appendAudit(state, accessPrincipal{Type: "user", ID: user.ID, Name: user.Name}, "access.login", "", user.ID)
 		return nil
 	})
@@ -325,7 +320,7 @@ func (a *accessManager) changeAccessPassword(c *gin.Context) {
 		user.PasswordExpiresAt = nil
 		state.Users[user.ID] = user
 		for id, session := range state.Sessions {
-			if session.UserID == user.ID && id != actor.Session {
+			if session.UserID == user.ID && !(actor.Method == authn.Session && id == actor.CredentialID) {
 				delete(state.Sessions, id)
 			}
 		}

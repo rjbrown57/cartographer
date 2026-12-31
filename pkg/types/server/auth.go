@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	proto "github.com/rjbrown57/cartographer/pkg/proto/cartographer/v1"
+	"github.com/rjbrown57/cartographer/pkg/types/authn"
 	"github.com/rjbrown57/cartographer/pkg/types/ui"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -20,21 +21,21 @@ func grpcPrincipalFromContext(ctx context.Context) *ui.GRPCPrincipal {
 	return principal
 }
 
-// grpcBearerToken extracts the bearer credential from incoming metadata.
-func grpcBearerToken(ctx context.Context) string {
+// grpcBearerToken extracts a bearer credential, distinguishing an absent
+// authorization header (eligible for scoped anonymous reads) from an invalid one.
+func grpcBearerToken(ctx context.Context) (string, error) {
 	incoming, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
-		return ""
+		return "", nil
 	}
 	values, ok := incoming["authorization"]
-	if !ok || len(values) == 0 {
-		return ""
+	if !ok {
+		return "", nil
 	}
-	parts := strings.SplitN(values[0], " ", 2)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "bearer") {
-		return ""
+	if len(values) != 1 {
+		return "", authn.ErrInvalidCredentials
 	}
-	return strings.TrimSpace(parts[1])
+	return authn.ParseBearer(values[0])
 }
 
 // grpcWriteNamespace extracts the namespace from a mutation request.
@@ -56,7 +57,11 @@ func grpcAuthInterceptor(authorizer *ui.GRPCAuthorizer, publicReads bool) grpc.U
 			if info.FullMethod == proto.Cartographer_Ping_FullMethodName || publicReads {
 				return handler(ctx, request)
 			}
-			principal, ok := authorizer.ResolveReadPrincipal(grpcBearerToken(ctx))
+			secret, err := grpcBearerToken(ctx)
+			if err != nil {
+				return nil, status.Error(codes.Unauthenticated, "read authentication required")
+			}
+			principal, ok := authorizer.ResolveReadPrincipalContext(ctx, secret)
 			if !ok {
 				return nil, status.Error(codes.Unauthenticated, "read authentication required")
 			}
@@ -86,7 +91,11 @@ func grpcAuthInterceptor(authorizer *ui.GRPCAuthorizer, publicReads bool) grpc.U
 			}
 			return handler(ctx, request)
 		}
-		principal, ok := authorizer.Authenticate(grpcBearerToken(ctx))
+		secret, err := grpcBearerToken(ctx)
+		if err != nil {
+			return nil, status.Error(codes.Unauthenticated, "service authentication required")
+		}
+		principal, ok := authorizer.AuthenticateContext(ctx, secret)
 		if !ok {
 			return nil, status.Error(codes.Unauthenticated, "service authentication required")
 		}
@@ -94,7 +103,7 @@ func grpcAuthInterceptor(authorizer *ui.GRPCAuthorizer, publicReads bool) grpc.U
 		if principal.Type == "service" {
 			defer authorizer.LockNamespaceWrite(namespace)()
 			// The service or grant may have been revoked while waiting.
-			principal, ok = authorizer.Authenticate(grpcBearerToken(ctx))
+			principal, ok = authorizer.AuthenticateContext(ctx, secret)
 			if !ok {
 				return nil, status.Error(codes.Unauthenticated, "service authentication required")
 			}
@@ -152,10 +161,13 @@ func (s *readAuthenticatedStream) SendMsg(message any) error {
 // response. The stream loop also checks it while idle so revoked streams close.
 func grpcReadStreamInterceptor(authorizer *ui.GRPCAuthorizer) grpc.StreamServerInterceptor {
 	return func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		secret := grpcBearerToken(stream.Context())
+		secret, err := grpcBearerToken(stream.Context())
+		if err != nil {
+			return status.Error(codes.Unauthenticated, "read authentication required")
+		}
 		namespace := ""
 		check := func() error {
-			principal, ok := authorizer.ResolveReadPrincipal(secret)
+			principal, ok := authorizer.ResolveReadPrincipalContext(stream.Context(), secret)
 			if !ok {
 				return status.Error(codes.Unauthenticated, "read authentication required")
 			}

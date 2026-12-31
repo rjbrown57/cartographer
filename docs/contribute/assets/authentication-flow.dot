@@ -1,0 +1,40 @@
+digraph AuthenticationFlow {
+    graph [rankdir=TB, bgcolor="#ffffff", pad=0.25, nodesep=0.35, ranksep=0.43,
+        fontname="DejaVu Sans", fontsize=11, splines=polyline];
+    node [shape=box, style="rounded,filled", fontname="DejaVu Sans", fontsize=11,
+        margin="0.16,0.10", color="#64748b", fontcolor="#172b42", fillcolor="#f1f5f9"];
+    edge [color="#52697f", arrowsize=0.75, fontname="DejaVu Sans", fontsize=9, fontcolor="#334e68"];
+
+    http [label="HTTP adapter\nBearer / session cookie / password"];
+    grpc [label="Public gRPC adapter\nBearer credentials"];
+    chain [label="authn.Authenticator\nShared provider chain", fillcolor="#e7f0fb", color="#6a9bc7"];
+    local [label="authn.Provider\nLocalCredentialProvider\nAPI keys · sessions · passwords", fillcolor="#e7f0fb", color="#6a9bc7"];
+    future [label="Future identity provider\nNot implemented", style="rounded,dashed", color="#94a3b8"];
+    identity [label="Verified Identity\nInternal ID + type + credential reference", fillcolor="#e8f5f0", color="#5d9b87"];
+    resolve [label="authn.PrincipalResolver\nResolve current local account and role", fillcolor="#e7f0fb", color="#6a9bc7"];
+    principal [label="Verified Principal\nInternal ID · type · name · local admin role", fillcolor="#e8f5f0", color="#5d9b87"];
+    policy [label="Transport policy + namespace authorization\nReader / Writer / Admin / Anonymous", fillcolor="#e8f5f0", color="#5d9b87"];
+    store [shape=cylinder, style=filled, fillcolor="#fff1d6", color="#b99954", label="Shared access store\nLocal accounts, keys, sessions, grants"];
+    trusted [label="Separate trusted flows\nBootstrap / private gRPC identity"];
+    data [label="Cartographer operations"];
+
+    { rank=same; http; grpc; }
+    { rank=same; local; future; }
+    { rank=same; resolve; store; }
+    { rank=same; principal; trusted; }
+
+    http -> chain;
+    grpc -> chain;
+    chain -> local [label="Verify"];
+    chain -> future [style=dashed, label="extension point"];
+    local -> identity;
+    future -> identity [style=dashed];
+    identity -> resolve;
+    resolve -> principal;
+    principal -> policy;
+    trusted -> policy [label="server-controlled"];
+    policy -> data;
+    local -> store [style=dashed, label="credential records", color="#9a7935"];
+    resolve -> store [style=dashed, label="current identity", color="#9a7935", constraint=false];
+    policy -> store [style=dashed, label="current grants", color="#9a7935", constraint=false];
+}

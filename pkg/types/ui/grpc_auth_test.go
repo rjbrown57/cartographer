@@ -17,7 +17,7 @@ func TestGRPCAuthorizerResolvesServiceCredentials(t *testing.T) {
 	store.state.Services[service.ID] = service
 	store.state.Keys[key.ID] = key
 	store.state.Grants = append(store.state.Grants, accessGrant{OwnerType: "service", OwnerID: service.ID, Namespace: "team"})
-	authorizer := &GRPCAuthorizer{store: store}
+	authorizer := newGRPCAuthorizerWithStore(store, "")
 
 	principal, ok := authorizer.Authenticate(secret)
 	if !ok || principal.ID != service.ID {
@@ -43,7 +43,7 @@ func TestGRPCAuthorizerReservedNamespace(t *testing.T) {
 	store.state.Services[service.ID] = service
 	store.state.Keys[key.ID] = key
 	const internalToken = "internal-test-secret"
-	authorizer := &GRPCAuthorizer{store: store, internalToken: internalToken}
+	authorizer := newGRPCAuthorizerWithStore(store, internalToken)
 
 	principal, ok := authorizer.Authenticate(secret)
 	if !ok || principal.Admin {

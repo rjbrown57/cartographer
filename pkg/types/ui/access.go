@@ -2,7 +2,6 @@ package ui
 
 import (
 	"bytes"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	proto "github.com/rjbrown57/cartographer/pkg/proto/cartographer/v1"
+	"github.com/rjbrown57/cartographer/pkg/types/authn"
 	"github.com/rjbrown57/cartographer/pkg/types/client"
 	"github.com/rjbrown57/cartographer/pkg/types/config"
 	bolt "go.etcd.io/bbolt"
@@ -28,18 +28,12 @@ var errAccessConflict = errors.New("access record already exists")
 var errAccessNotFound = errors.New("access record not found")
 var errAccessForbidden = errors.New("access change is forbidden")
 
-type accessPrincipal struct {
-	Type    string
-	ID      string
-	Name    string
-	Admin   bool
-	KeyID   string
-	Session string
-	Legacy  bool
-}
+// accessPrincipal is the shared transport-independent identity.
+type accessPrincipal = authn.Principal
 
 type accessManager struct {
 	store           *accessStore
+	authenticator   authn.Authenticator
 	disableReadAuth bool
 	legacy          *adminAuthenticator
 	attemptMu       sync.Mutex
@@ -71,12 +65,12 @@ func newAccessManager(webConfig *config.WebConfig, db *bolt.DB) (*accessManager,
 	if err != nil {
 		return nil, err
 	}
-	return newAccessManagerWithStore(webConfig, store), nil
+	return newAccessManagerWithStore(webConfig, store, newAuthenticator(store)), nil
 }
 
 // newAccessManagerWithStore binds HTTP authentication to the server's shared access store.
-func newAccessManagerWithStore(webConfig *config.WebConfig, store *accessStore) *accessManager {
-	return &accessManager{store: store, disableReadAuth: webConfig.Auth.DisableReadAuth, legacy: newAdminAuthenticator(webConfig), loginAttempts: make(map[string]loginAttempt)}
+func newAccessManagerWithStore(webConfig *config.WebConfig, store *accessStore, authenticator authn.Authenticator) *accessManager {
+	return &accessManager{store: store, authenticator: authenticator, disableReadAuth: webConfig.Auth.DisableReadAuth, legacy: newAdminAuthenticator(webConfig), loginAttempts: make(map[string]loginAttempt)}
 }
 
 // pruneLoginAttempts removes elapsed windows while the attempt mutex is held.
@@ -152,45 +146,37 @@ func (a *accessManager) hasUsers() bool {
 	return len(a.store.state.Users) > 0
 }
 
-// principal validates a bearer key or browser cookie against current persisted state.
+// principal resolves an authenticated human or bootstrap identity for HTTP mutations.
 func (a *accessManager) principal(c *gin.Context) *accessPrincipal {
+	return a.resolvePrincipal(c, false)
+}
+
+// resolvePrincipal extracts HTTP credentials and delegates verification to the
+// shared provider. Service identities are accepted only by data-read routes.
+func (a *accessManager) resolvePrincipal(c *gin.Context, allowService bool) *accessPrincipal {
 	header := c.GetHeader("Authorization")
+	var credential authn.Credential
 	if header != "" {
-		if !strings.HasPrefix(header, "Bearer ") {
+		secret, err := authn.ParseBearer(header)
+		if err != nil {
 			return nil
 		}
-		hash := credentialHash(strings.TrimPrefix(header, "Bearer "))
-		a.store.mu.RLock()
-		defer a.store.mu.RUnlock()
-		for _, key := range a.store.state.Keys {
-			if subtle.ConstantTimeCompare([]byte(key.Hash), []byte(hash)) != 1 || key.ExpiresAt != nil && !time.Now().Before(*key.ExpiresAt) {
-				continue
-			}
-			if key.OwnerType == "user" {
-				user, ok := activeUser(a.store.state, key.OwnerID, time.Now())
-				if ok {
-					return &accessPrincipal{Type: "user", ID: user.ID, Name: user.Name, Admin: user.Admin, KeyID: key.ID}
-				}
-			}
+		credential = authn.Credential{Kind: authn.Bearer, Secret: secret}
+	} else if cookie, err := c.Cookie(accessSessionCookie); err == nil {
+		credential = authn.Credential{Kind: authn.Session, Secret: cookie}
+	} else {
+		// Bootstrap is a separate server-only flow. It never reaches the
+		// public credential provider and stops once the first account exists.
+		if !a.hasUsers() && a.legacy.isAdminRequest(c) {
+			return &accessPrincipal{Type: "bootstrap", Name: "Bootstrap admin", Admin: true, Method: authn.BootstrapSession}
 		}
 		return nil
 	}
-	if cookie, err := c.Cookie(accessSessionCookie); err == nil {
-		hash := credentialHash(cookie)
-		a.store.mu.RLock()
-		defer a.store.mu.RUnlock()
-		now := time.Now()
-		if session, ok := a.store.state.Sessions[hash]; ok && sessionActive(session, now) {
-			if user, active := activeUser(a.store.state, session.UserID, now); active {
-				return &accessPrincipal{Type: "user", ID: user.ID, Name: user.Name, Admin: user.Admin, Session: hash}
-			}
-		}
+	actor, err := a.authenticator.Authenticate(c.Request.Context(), credential)
+	if err != nil || (actor.Type != authn.User && !(allowService && credential.Kind == authn.Bearer && actor.Type == authn.Service)) {
 		return nil
 	}
-	if !a.hasUsers() && a.legacy.isAdminRequest(c) {
-		return &accessPrincipal{Type: "bootstrap", Name: "Bootstrap admin", Admin: true, Legacy: true}
-	}
-	return nil
+	return &actor
 }
 
 // canWrite reports whether the caller has an exact namespace grant.
@@ -243,7 +229,7 @@ func denyAccess(c *gin.Context, actor *accessPrincipal) {
 
 // safeMutation rejects cross-origin cookie requests that lack the app's request header.
 func safeMutation(c *gin.Context, actor *accessPrincipal) bool {
-	if actor == nil || actor.KeyID != "" || actor.Legacy || c.Request.Method == http.MethodGet {
+	if actor == nil || actor.Method == authn.Bearer || actor.Method == authn.BootstrapSession || c.Request.Method == http.MethodGet {
 		return true
 	}
 	if c.GetHeader(accessRequestHeader) != "1" || c.GetHeader("Sec-Fetch-Site") == "cross-site" {
@@ -259,21 +245,9 @@ func (a *accessManager) requireDataReader(allowAnonymous bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("Cache-Control", "private, no-store")
 		if !a.disableReadAuth {
-			actor := a.principal(c)
-			if actor == nil {
-				header := c.GetHeader("Authorization")
-				resolver := GRPCAuthorizer{store: a.store}
-				if strings.HasPrefix(header, "Bearer ") {
-					if service, ok := resolver.Authenticate(strings.TrimPrefix(header, "Bearer ")); ok {
-						actor = &accessPrincipal{Type: "service", ID: service.ID, Name: service.Name}
-					}
-				}
-			}
+			actor := a.resolvePrincipal(c, true)
 			if actor == nil && allowAnonymous && c.GetHeader("Authorization") == "" {
-				resolver := GRPCAuthorizer{store: a.store}
-				if public, ok := resolver.ResolveReadPrincipal(""); ok {
-					actor = &accessPrincipal{Type: public.Type, ID: public.ID, Name: public.Name}
-				}
+				actor, _ = a.store.anonymousReadPrincipal()
 			}
 			if actor == nil {
 				denyAccess(c, nil)
@@ -395,7 +369,7 @@ func (a *accessManager) requireNoteWriter(_ *client.CartographerClient) gin.Hand
 		// Administrators can provision a namespace directly or when saving its
 		// first note. Non-admins must already have an explicit writer grant.
 		if c.Request.Method == http.MethodPost && actor.Admin {
-			if err := (&GRPCAuthorizer{store: a.store}).RegisterNamespace(namespace); err != nil {
+			if err := a.store.registerNamespace(namespace); err != nil {
 				accessError(c, err)
 				return
 			}

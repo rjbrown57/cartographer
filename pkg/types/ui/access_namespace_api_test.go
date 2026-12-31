@@ -60,7 +60,7 @@ func TestNamespacePermissionCheckboxes(t *testing.T) {
 	if manager.canRead(*actor, "production") {
 		t.Fatal("reader revocation failed")
 	}
-	auth := &GRPCAuthorizer{store: manager.store}
+	auth := newGRPCAuthorizerWithStore(manager.store, "")
 	if !auth.CanWrite(&GRPCPrincipal{Type: "service", ID: "explorer"}, "empty") || !manager.canRead(accessPrincipal{Type: anonymousOwner, ID: anonymousOwner}, "empty") {
 		t.Fatal("other principals modified")
 	}
@@ -94,7 +94,7 @@ func TestExistingAndEmptyNamespacesPersist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	auth := &GRPCAuthorizer{store: store}
+	auth := newGRPCAuthorizerWithStore(store, "")
 	if !slices.Contains(auth.KnownNamespaces(), "team-a") || !slices.Contains(auth.KnownNamespaces(), "public-docs") || slices.Contains(auth.KnownNamespaces(), adminNamespace) {
 		t.Fatal("existing namespace discovery failed")
 	}
@@ -121,7 +121,7 @@ func TestExistingAndEmptyNamespacesPersist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	auth = &GRPCAuthorizer{store: reopened}
+	auth = newGRPCAuthorizerWithStore(reopened, "")
 	explorer := &GRPCPrincipal{Type: "service", ID: "explorer"}
 	if !slices.Contains(auth.KnownNamespaces(), "team-a") || !slices.Contains(auth.KnownNamespaces(), "team-future") || !slices.Contains(auth.KnownNamespaces(), "empty") || !auth.CanWrite(explorer, "team-a") || auth.CanWrite(explorer, "team-future") {
 		t.Fatal("empty namespace or explicit grant lost on restart")

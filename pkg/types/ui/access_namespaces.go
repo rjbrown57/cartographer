@@ -42,16 +42,24 @@ func (a *GRPCAuthorizer) KnownNamespaces() []string {
 // RegisterNamespace preserves namespaces written through the trusted local
 // gRPC bypass, even after their last note is removed.
 func (a *GRPCAuthorizer) RegisterNamespace(name string) error {
-	if a == nil || a.store == nil || !validAccessNamespace(name) {
+	if a == nil || a.store == nil {
 		return nil
 	}
-	a.store.mu.RLock()
-	_, exists := a.store.state.Namespaces[name]
-	a.store.mu.RUnlock()
+	return a.store.registerNamespace(name)
+}
+
+// registerNamespace stores an independent namespace resource.
+func (s *accessStore) registerNamespace(name string) error {
+	if !validAccessNamespace(name) {
+		return nil
+	}
+	s.mu.RLock()
+	_, exists := s.state.Namespaces[name]
+	s.mu.RUnlock()
 	if exists {
 		return nil
 	}
-	return a.store.mutateAccessState(func(state *accessState) error {
+	return s.mutateAccessState(func(state *accessState) error {
 		if _, exists := state.Namespaces[name]; !exists {
 			state.Namespaces[name] = accessNamespace{Name: name}
 		}
