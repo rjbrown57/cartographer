@@ -9,7 +9,7 @@ import type { NoteData } from '../shared/types.js';
 import { invalidateCache } from '../components/cache.js';
 import { FormatData, GetWritingStatistics, IsValidNamespace, NormalizeTimestamp, ParseCommaList, ParseDataValue, ResolveReturnPath } from '../noteEditor.js';
 import { RenderMarkdown } from '../shared/markdown.js';
-import { GetAdminSession, GetNamespaces, GetNotes, RequestJSON } from './api.js';
+import { EmptyAdminSession, GetAdminSession, GetNamespaceWritePermission, GetNamespaces, GetNotes, RequestJSON, type AdminSession } from './api.js';
 import { DiagramCanvas } from './DiagramCanvas.js';
 import { DiagramData, DiagramSize, GetDiagramScene, MaxDiagramBytes, type DiagramScene } from './diagram.js';
 import { JoyShell } from './JoyShell.js';
@@ -18,6 +18,7 @@ type Mode = 'read' | 'create' | 'edit';
 type EditorMode = 'write' | 'split' | 'preview';
 type Template = { id: string; name: string; body: string; tags?: string[] };
 type Draft = { title: string; body: string; namespace: string; url: string; tags: string; source: string; author: string; data: string };
+type NamespacePermission = { namespace: string; session: AdminSession; canWrite: boolean };
 
 const params = new URLSearchParams(location.search);
 const initialMode: Mode = params.get('mode') === 'create' ? 'create' : params.get('mode') === 'edit' ? 'edit' : 'read';
@@ -39,7 +40,9 @@ export function NoteApp(): React.JSX.Element {
   const [note, setNote] = useState<NoteData | null>(null);
   const [draft, setDraft] = useState<Draft>(() => ToDraft(null, initialNamespace));
   const [baseline, setBaseline] = useState(JSON.stringify(ToDraft(null, initialNamespace)));
-  const [admin, setAdmin] = useState(false);
+  const [session, setSession] = useState<AdminSession>(EmptyAdminSession);
+  const [namespacePermission, setNamespacePermission] = useState<NamespacePermission | null>(null);
+  const permissionSequence = useRef(0);
   const [configured, setConfigured] = useState(false);
   const [namespaces, setNamespaces] = useState<string[]>([]);
   const [templates, setTemplates] = useState<Template[]>([]);
@@ -58,10 +61,12 @@ export function NoteApp(): React.JSX.Element {
   const linkSearch = useMemo(() => CreateNoteLinkSource(() => linkIdentity.current, setLinkStatus), []);
   const markdownExtensions = useMemo(() => [markdown(), EditorView.lineWrapping, autocompletion({ override: [linkSearch.source] })], [linkSearch]);
   const dirty = JSON.stringify(draft) !== baseline || diagramDirty;
+  const namespaceWritable = namespacePermission?.namespace === namespace && namespacePermission.session === session && namespacePermission.canWrite;
+  const canWrite = namespaceWritable || mode === 'create' && Boolean(session.user);
 
   useEffect(() => {
     let active = true;
-    void GetAdminSession().then(value => { if (active) { setAdmin(value.admin); setConfigured(value.configured); } });
+    void GetAdminSession().then(value => { if (active) { setSession(value); setConfigured(value.configured); } });
     void GetNamespaces().then(value => { if (active) setNamespaces(value); }).catch(() => {});
     void RequestJSON<{ templates: Template[] }>('/v1/admin/templates').then(value => { if (active) setTemplates(value.templates || []); }).catch(() => {});
     if (initialMode === 'create') return () => { active = false; };
@@ -82,6 +87,18 @@ export function NoteApp(): React.JSX.Element {
     return () => { active = false; };
   }, []);
 
+  // Permission belongs to the exact namespace and session that were checked. Ignore
+  // older requests and reuse the refreshed result when a successful save enters edit mode.
+  useEffect(() => {
+    if (namespacePermission?.namespace === namespace && namespacePermission.session === session) return;
+    const sequence = ++permissionSequence.current;
+    let active = true;
+    void GetNamespaceWritePermission(namespace).catch(() => false).then(canWrite => {
+      if (active && sequence === permissionSequence.current) setNamespacePermission({ namespace, session, canWrite });
+    });
+    return () => { active = false; };
+  }, [namespace, session, namespacePermission]);
+
   useEffect(() => {
     if (!dirty || mode === 'read') return;
     const onUnload = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ''; };
@@ -94,7 +111,7 @@ export function NoteApp(): React.JSX.Element {
   }, [note?.title]);
 
   useEffect(() => {
-    if (!admin || mode === 'read') return;
+    if (!canWrite || mode === 'read') return;
     const onKey = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
         event.preventDefault();
@@ -104,7 +121,7 @@ export function NoteApp(): React.JSX.Element {
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [admin, mode]);
+  }, [canWrite, mode]);
 
   // GoToHeading focuses the corresponding Markdown heading in the writing pane.
   function GoToHeading(line: number): void {
@@ -174,9 +191,18 @@ export function NoteApp(): React.JSX.Element {
     try {
       await RequestJSON('/v1/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       const saved: NoteData = { ...payload, id };
-      setNote(saved); setNamespace(draft.namespace); setBaseline(JSON.stringify(draft)); setMode('edit');
+      // Creation may have granted this user access to the namespace without
+      // changing its name. Resolve that grant before leaving create mode.
+      ++permissionSequence.current;
+      const [updatedSession, writable] = await Promise.all([
+        GetAdminSession().catch(() => session),
+        GetNamespaceWritePermission(payload.namespace).catch(() => false),
+      ]);
+      setNamespacePermission({ namespace: payload.namespace, session: updatedSession, canWrite: writable });
+      setSession(updatedSession); setConfigured(updatedSession.configured);
+      setNote(saved); setNamespace(payload.namespace); setBaseline(JSON.stringify(draft)); setMode('edit');
       sceneBaselineRef.current = JSON.stringify(sceneRef.current); setDiagramDirty(false);
-      const url = new URL(location.href); url.searchParams.set('id', id); url.searchParams.set('namespace', draft.namespace); url.searchParams.set('mode', 'edit'); history.replaceState(null, '', url);
+      const url = new URL(location.href); url.searchParams.set('id', id); url.searchParams.set('namespace', payload.namespace); url.searchParams.set('mode', 'edit'); history.replaceState(null, '', url);
       invalidateCache(); setStatus('Saved just now.');
     } catch { setStatus('Unable to save note. Your draft remains in the editor.'); }
     finally { setSaving(false); }
@@ -189,7 +215,7 @@ export function NoteApp(): React.JSX.Element {
     catch { setStatus('Unable to delete note.'); }
   }
 
-  const mayEdit = admin && (mode === 'create' || mode === 'edit');
+  const mayEdit = canWrite && (mode === 'create' || mode === 'edit');
   const stats = GetWritingStatistics(draft.body);
   const outline = draft.body.split("\n").map((text, line) => ({ match: /^(#{1,6})\s+(.+)/.exec(text), line: line + 1 })).filter(item => item.match).map(item => ({ line: item.line, level: item.match![1].length, title: item.match![2] }));
   const siteName = document.getElementById('react-note-root')?.dataset.siteName || 'Cartographer';
@@ -199,7 +225,7 @@ export function NoteApp(): React.JSX.Element {
       <Typography component="a" href="/" level="title-lg" sx={{ color: 'text.primary', textDecoration: 'none', fontFamily: 'display' }}>{siteName}</Typography>
       <Typography level="body-sm" sx={{ color: 'text.secondary', borderLeft: '1px solid #cbd5e1', pl: 1.5 }}>{mode === 'create' ? 'New note' : mode === 'edit' ? 'Edit note' : 'Note'}</Typography>
       <Stack direction="row" spacing={0.75} alignItems="center" sx={{ ml: 'auto' }}>
-        {mode === 'read' && note && <><Tooltip title="Raw JSON"><IconButton component="a" href={`/v1/get?${new URLSearchParams({ id: note.id, namespace })}`} target="_blank" rel="noopener noreferrer" variant="outlined" color="neutral" aria-label="Raw JSON"><i className="bi bi-code-slash" /></IconButton></Tooltip>{admin && <><Tooltip title="Edit note"><IconButton onClick={() => ChangeNoteMode('edit')} aria-label="Edit note"><i className="bi bi-pencil" /></IconButton></Tooltip><Tooltip title="Delete note"><IconButton variant="outlined" color="danger" onClick={() => void DeleteNote()} aria-label="Delete note"><i className="bi bi-trash" /></IconButton></Tooltip></>}</>}
+        {mode === 'read' && note && <><Tooltip title="Raw JSON"><IconButton component="a" href={`/v1/get?${new URLSearchParams({ id: note.id, namespace })}`} target="_blank" rel="noopener noreferrer" variant="outlined" color="neutral" aria-label="Raw JSON"><i className="bi bi-code-slash" /></IconButton></Tooltip>{canWrite && <><Tooltip title="Edit note"><IconButton onClick={() => ChangeNoteMode('edit')} aria-label="Edit note"><i className="bi bi-pencil" /></IconButton></Tooltip><Tooltip title="Delete note"><IconButton variant="outlined" color="danger" onClick={() => void DeleteNote()} aria-label="Delete note"><i className="bi bi-trash" /></IconButton></Tooltip></>}</>}
         {mayEdit && <><Typography level="body-xs" role="status" sx={{ display: { xs: 'none', sm: 'block' }, color: dirty ? 'warning.700' : 'text.tertiary' }}>{status || (dirty ? 'Unsaved changes' : 'All changes saved')}</Typography><Tooltip title="Note details"><IconButton variant="outlined" color="neutral" aria-label="Note details" aria-controls="react-note-details" aria-expanded={detailsOpen} onClick={() => setDetailsOpen(value => !value)}><i className="bi bi-sliders2" /></IconButton></Tooltip><Tooltip title="Cancel editing"><IconButton variant="plain" color="neutral" aria-label="Cancel editing" onClick={CancelEditing}><i className="bi bi-x-lg" /></IconButton></Tooltip><Tooltip title={saving ? 'Saving…' : 'Save note'}><IconButton type="submit" form="react-note-form" disabled={saving} aria-label={saving ? 'Saving note' : 'Save note'}><i className="bi bi-check2" /></IconButton></Tooltip></>}
       </Stack>
     </Sheet>
@@ -214,7 +240,7 @@ export function NoteApp(): React.JSX.Element {
       {GetDiagramScene(note) && <DiagramCanvas scene={GetDiagramScene(note)!} readOnly />}
       {note.data && !GetDiagramScene(note) && <Box component="details" sx={{ mt: 2 }}><Typography component="summary" level="title-sm">Structured data</Typography><Box component="pre" sx={{ overflow: 'auto', bgcolor: '#0f172a', color: '#e2e8f0', p: 2, borderRadius: 'sm' }}>{JSON.stringify(note.data, null, 2)}</Box></Box>}
     </Sheet></Box>}
-    {!loading && mode !== 'read' && !admin && <Alert color="warning" sx={{ m: 3 }}>{configured ? 'Admin access is required to author notes. Unlock admin tools from the notes page first.' : 'Note authoring is unavailable because admin authentication is not configured.'}</Alert>}
+    {!loading && mode !== 'read' && !canWrite && <Alert color="warning" sx={{ m: 3 }}>{configured ? 'Writer access is required for this namespace. Return to the notes page and open Settings → Access to sign in.' : 'Note authoring is unavailable because access is not configured.'}</Alert>}
     {!loading && mayEdit && <Box component="form" ref={formRef} id="react-note-form" className="joy-note-editor" onSubmit={event => void SaveNote(event)}>
       {detailsOpen && <Sheet component="aside" id="react-note-details" className="joy-note-details"><Stack direction="row" alignItems="center" sx={{ mb: 1 }}><Typography level="h2" sx={{ flex: 1 }}>Note details</Typography><IconButton variant="plain" aria-label="Close details" onClick={() => setDetailsOpen(false)}><i className="bi bi-x-lg" /></IconButton></Stack><Typography level="body-sm" sx={{ mb: 2 }}>{stats.words} words · {stats.readingTime}</Typography><Divider sx={{ mb: 2 }} /><Typography level="title-md">Outline</Typography><Stack sx={{ mb: 2 }}>{outline.length ? outline.map(item => <Button key={item.line} variant="plain" color="neutral" size="sm" sx={{ justifyContent: 'start', pl: item.level }} onClick={() => GoToHeading(item.line)}>{item.title}</Button>) : <Typography level="body-sm">Add Markdown headings to build an outline.</Typography>}</Stack>
       <Stack spacing={2}>

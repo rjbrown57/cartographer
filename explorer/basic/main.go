@@ -18,14 +18,14 @@ import (
 func main() {
 	var discoveryTimeout time.Duration
 	var interval time.Duration
-	var address string
+	var connectionOptions client.CartographerClientOptions
 	var namespace string
-	var port int
 	var sourceID string
 	var targetURL string
 
-	flag.StringVar(&address, "address", "localhost", "Cartographer gRPC address")
-	flag.IntVar(&port, "port", 8080, "Cartographer gRPC port")
+	flag.StringVar(&connectionOptions.Address, "address", "localhost", "Cartographer gRPC address")
+	flag.IntVar(&connectionOptions.Port, "port", 8080, "Cartographer gRPC port")
+	client.RegisterGRPCAuthFlags(flag.CommandLine, &connectionOptions)
 	flag.StringVar(&namespace, "namespace", basic.DefaultNamespace, "target Cartographer namespace")
 	flag.StringVar(&sourceID, "source-id", basic.DefaultSourceID, "stable explorer source identity")
 	flag.StringVar(&targetURL, "url", "", "target URL to fetch data from (required)")
@@ -40,11 +40,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	cc := client.NewCartographerClient(&client.CartographerClientOptions{
-		Address: address,
-		Port:    port,
-		Ctx:     ctx,
-	})
+	connectionOptions.Ctx = ctx
+	connectionOptions.Token = client.ResolveServiceToken(connectionOptions.Token)
+	cc := client.NewCartographerClient(&connectionOptions)
 	defer cc.ClientConn.Close()
 
 	// https://restcountries.com/v3.1/name/deutschland

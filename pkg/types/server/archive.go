@@ -9,6 +9,7 @@ import (
 	proto "github.com/rjbrown57/cartographer/pkg/proto/cartographer/v1"
 	"github.com/rjbrown57/cartographer/pkg/types/backend"
 	"github.com/rjbrown57/cartographer/pkg/types/metrics"
+	"github.com/rjbrown57/cartographer/pkg/types/ui"
 )
 
 // Export writes a consistent database snapshot without holding a transaction during download.
@@ -19,6 +20,9 @@ func (c *CartographerServer) Export(w io.Writer) error {
 	}
 	snapshot, err := store.Snapshot()
 	if err != nil {
+		return err
+	}
+	if err := ui.SanitizeArchiveAccess(snapshot); err != nil {
 		return err
 	}
 	return backend.WriteArchive(w, snapshot)
@@ -37,6 +41,11 @@ func (c *CartographerServer) Import(r io.Reader, mode string) (*backend.ImportRe
 	if !ok {
 		return nil, fmt.Errorf("backend does not support archives")
 	}
+	// Reject malformed access data even when merge would skip the record, and
+	// never restore a browser session copied from another database.
+	if err := ui.SanitizeArchiveAccess(snapshot); err != nil {
+		return nil, err
+	}
 	// Validate all incoming notes, even those a merge would skip.
 	if err := visitArchiveNotes(snapshot, nil); err != nil {
 		return nil, err
@@ -48,6 +57,9 @@ func (c *CartographerServer) Import(r io.Reader, mode string) (*backend.ImportRe
 	var stagedIndex bleve.Index
 	stagedCache := make(NSCache)
 	result, err := store.Restore(snapshot, mode, func(staged *backend.Snapshot) error {
+		if err := ui.ValidateArchiveAccess(staged); err != nil {
+			return err
+		}
 		var err error
 		stagedIndex, err = bleve.NewMemOnly(bleve.NewIndexMapping())
 		if err != nil {

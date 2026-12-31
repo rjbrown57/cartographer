@@ -100,3 +100,30 @@ notes:
 		t.Fatalf("expected 2 notes in dev namespace, got %d", got)
 	}
 }
+
+// TestGRPCAuthConfiguration verifies that gRPC authentication can be explicitly disabled.
+func TestGRPCAuthConfiguration(t *testing.T) {
+	configFile, err := utils.GetTestFile()
+	if err != nil {
+		t.Fatalf("Failed to create temp config: %s", err)
+	}
+
+	testConfig := `
+apiVersion: v1beta
+cartographer:
+  auth:
+    disableGrpcAuth: true
+`
+	if _, err := configFile.Write([]byte(testConfig)); err != nil {
+		t.Fatalf("Failed to write temp config: %s", err)
+	}
+	t.Cleanup(func() {
+		configFile.Close()
+		os.Remove(configFile.Name())
+	})
+
+	c := NewCartographerConfig(configFile.Name())
+	if !c.ServerConfig.Auth.DisableGRPCAuth {
+		t.Fatal("expected gRPC authentication to be disabled")
+	}
+}
