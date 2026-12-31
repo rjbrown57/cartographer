@@ -1,0 +1,65 @@
+digraph RequestFlow {
+    graph [rankdir=TB, bgcolor="#ffffff", pad=0.22, nodesep=0.25, ranksep=0.42,
+        fontname="DejaVu Sans", fontsize=11, splines=polyline, compound=true];
+    node [shape=box, style="rounded,filled", fontname="DejaVu Sans", fontsize=11,
+        margin="0.16,0.10", color="#64748b", fontcolor="#172b42", fillcolor="#f1f5f9"];
+    edge [color="#52697f", arrowsize=0.75, fontname="DejaVu Sans", fontsize=9,
+        fontcolor="#334e68"];
+
+    browser [label="Browser / REST client\nReact UI or HTTP API"];
+    cli [label="CLI / MCP\nCommands and tools"];
+    explorers [label="Explorers\nDiscover and reconcile"];
+    { rank=same; browser; cli; explorers; }
+
+    subgraph cluster_server {
+        label="";
+        labelloc=t; labeljust=l; fontsize=13; fontcolor="#1e3a5f";
+        color="#b7c8d8"; style="rounded,filled"; fillcolor="#f8fafc"; margin=16;
+
+        node [fillcolor="#e7f0fb", color="#6a9bc7"];
+        gin [label="Gin HTTP routes\nHTTP auth + validation"];
+        public [label="Public gRPC listener\nProtobuf RPCs, optional TLS"];
+        private [label="Private gRPC transport\nbufconn + internal identity"];
+        auth [label="gRPC dispatch\nAuthenticate data RPCs\nAuthorize reads and writes"];
+
+        node [fillcolor="#e8f5f0", color="#5d9b87"];
+        ops [label="Cartographer service\nAdd / Delete / Get / StreamGet / Ping"];
+        write [label="Mutation handling\nValidate notes, apply metadata"];
+        read [label="Read handling\nNamespace, tags, search, stream"];
+        cache [label="In-memory read model\nNamespace cache + Bleve search index"];
+
+        node [fillcolor="#fef4e2", color="#b99954"];
+        access [label="Shared access store\nUsers, sessions, keys, grants, audit"];
+        backend [label="Backend interface\nAdd / Delete / Get / archives"];
+        db [shape=cylinder, style=filled, fillcolor="#fff1d6", label="BoltDB\ndata_store · meta · http_access"];
+
+        { rank=same; gin; public; }
+        { rank=same; private; access; }
+        { rank=same; write; read; }
+        { rank=same; backend; cache; }
+
+        gin -> private [label="note / template RPCs"];
+        private -> auth;
+        public -> auth;
+        auth -> ops;
+        ops -> write [label="Add / Delete"];
+        ops -> read [label="Get / StreamGet"];
+        write -> backend [label="persist"];
+        backend -> db [label="note records"];
+        backend -> cache [label="after durable success", color="#24775e", fontcolor="#20634e"];
+        read -> cache [label="query"];
+        gin -> access [style=dashed, label="HTTP policy / accounts", color="#9a7935"];
+        auth -> access [style=dashed, label="gRPC policy / audit", color="#9a7935", constraint=false];
+        access -> db [style=dashed, label="access state", color="#9a7935"];
+    }
+
+    browser -> gin [label="HTTP"];
+    cli -> gin [label="HTTP (access commands)", style=dotted];
+    cli -> public [label="gRPC"];
+    explorers -> public [label="gRPC"];
+
+    // Keep origin groups and read/write paths in a predictable order.
+    browser -> cli -> explorers [style=invis, weight=10];
+    gin -> public [style=invis, weight=10];
+    write -> read [style=invis, weight=10];
+}
