@@ -2,7 +2,9 @@ package client
 
 import (
 	"github.com/rjbrown57/cartographer/pkg/log"
+	cartoclient "github.com/rjbrown57/cartographer/pkg/types/client"
 
+	accesscmd "github.com/rjbrown57/cartographer/cmd/client/access"
 	andcmd "github.com/rjbrown57/cartographer/cmd/client/add"
 	deletecmd "github.com/rjbrown57/cartographer/cmd/client/delete"
 	getcmd "github.com/rjbrown57/cartographer/cmd/client/get"
@@ -12,8 +14,9 @@ import (
 )
 
 var (
-	port int
-	addr string
+	port              int
+	addr              string
+	connectionOptions cartoclient.CartographerClientOptions
 )
 
 // rootCmd represents the base command when called without any subcommands
@@ -30,7 +33,8 @@ var ClientCmd = &cobra.Command{
 }
 
 func init() {
-	ClientCmd.AddCommand(pingcmd.PingCmd, getcmd.GetCmd, andcmd.AddCmd, deletecmd.DeleteCmd)
+	ClientCmd.AddCommand(pingcmd.PingCmd, getcmd.GetCmd, andcmd.AddCmd, deletecmd.DeleteCmd, accesscmd.AccessCmd)
 	ClientCmd.PersistentFlags().IntVarP(&port, "port", "p", 8080, "port to communicate with cartographer server on")
 	ClientCmd.PersistentFlags().StringVarP(&addr, "address", "a", "", "address of cartographer server")
+	cartoclient.RegisterGRPCAuthFlags(ClientCmd.PersistentFlags(), &connectionOptions)
 }

@@ -15,6 +15,8 @@ type ServerConfig struct {
 	Port      int           `yaml:"port,omitempty"`
 	WebConfig WebConfig     `yaml:"web,omitempty"`
 	Backend   BackendConfig `yaml:"backend,omitempty"`
+	Auth      AuthConfig    `yaml:"auth,omitempty"`
+	TLS       TLSConfig     `yaml:"tls,omitempty"`
 }
 
 type WebConfig struct {
@@ -25,7 +27,13 @@ type WebConfig struct {
 }
 
 type AuthConfig struct {
-	AdminToken string `yaml:"adminToken,omitempty"`
+	AdminToken      string `yaml:"adminToken,omitempty"`
+	DisableGRPCAuth bool   `yaml:"disableGrpcAuth,omitempty"`
+}
+
+type TLSConfig struct {
+	CertFile string `yaml:"certFile,omitempty"`
+	KeyFile  string `yaml:"keyFile,omitempty"`
 }
 
 type CartographerConfig struct {

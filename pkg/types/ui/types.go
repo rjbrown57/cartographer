@@ -22,15 +22,7 @@ type CartographerUI struct {
 }
 
 // NewCartographerUI connects the UI client and archive service to the HTTP router.
-func NewCartographerUI(o *config.ServerConfig, archives ...backend.ArchiveService) *CartographerUI {
-
-	co := client.CartographerClientOptions{
-		Address: o.Address,
-		Port:    o.Port,
-	}
-
-	carto := client.NewCartographerClient(&co)
-
+func NewCartographerUI(o *config.ServerConfig, carto *client.CartographerClient, archives ...backend.ArchiveService) *CartographerUI {
 	c := CartographerUI{
 		Client:   carto,
 		Server:   NewGinServer(carto, &o.WebConfig, archives...),

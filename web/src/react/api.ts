@@ -2,11 +2,15 @@ import type { NoteData } from '../shared/types.js';
 
 export type NotesResponse = { response?: { notes?: NoteData[] } };
 export type NamespaceResponse = { response?: { msg?: string[] } };
-export type AdminSession = { admin: boolean; configured: boolean };
+export type AccessUser = { id: string; username: string; name: string; email?: string; admin: boolean; passwordExpiresAt?: string };
+export type AdminSession = { admin: boolean; configured: boolean; bootstrap: boolean; user?: AccessUser; writerNamespaces: string[]; writerPatterns: string[]; canCreateNamespace: boolean; canManageTemplates: boolean };
+export const EmptyAdminSession: AdminSession = { admin: false, configured: false, bootstrap: false, writerNamespaces: [], writerPatterns: [], canCreateNamespace: false, canManageTemplates: false };
 
 // RequestJSON makes same-origin API requests and reports HTTP failures.
 export async function RequestJSON<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, { credentials: 'same-origin', ...init });
+  const headers = new Headers(init?.headers);
+  if (init?.method && !['GET', 'HEAD'].includes(init.method.toUpperCase())) headers.set('X-Cartographer-Request', '1');
+  const response = await fetch(path, { credentials: 'same-origin', ...init, headers });
   if (!response.ok) {
     throw new Error(`Request failed (${response.status})`);
   }
@@ -27,7 +31,13 @@ export async function GetNamespaces(): Promise<string[]> {
   return payload.response?.msg ?? [];
 }
 
-// GetAdminSession reports the current same-origin admin session.
+// GetAdminSession reports the current same-origin user and namespace permissions.
 export async function GetAdminSession(): Promise<AdminSession> {
   return RequestJSON<AdminSession>('/v1/admin/session');
+}
+
+// GetNamespaceWritePermission asks the server to evaluate the namespace grant using Go's regexp dialect.
+export async function GetNamespaceWritePermission(namespace: string): Promise<boolean> {
+  const payload = await RequestJSON<{ canWrite: boolean }>(`/v1/access/can-write?${new URLSearchParams({ namespace })}`);
+  return payload.canWrite;
 }

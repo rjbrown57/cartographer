@@ -34,8 +34,12 @@ var DeleteCmd = &cobra.Command{
 		}
 
 		o := client.CartographerClientOptions{
-			Address: addr,
-			Port:    port,
+			Address:               addr,
+			Port:                  port,
+			Token:                 client.ResolveServiceToken(mustStringFlag(cmd, "token")),
+			TLS:                   mustBoolFlag(cmd, "tls"),
+			TLSInsecureSkipVerify: mustBoolFlag(cmd, "tls-insecure-skip-verify"),
+			TLSServerName:         mustStringFlag(cmd, "tls-server-name"),
 		}
 		c := client.NewCartographerClient(&o)
 		if err != nil {
@@ -54,6 +58,18 @@ var DeleteCmd = &cobra.Command{
 
 		fmt.Printf("%s", out)
 	},
+}
+
+// mustStringFlag reads an inherited client string flag.
+func mustStringFlag(cmd *cobra.Command, name string) string {
+	value, _ := cmd.Flags().GetString(name)
+	return value
+}
+
+// mustBoolFlag reads an inherited client boolean flag.
+func mustBoolFlag(cmd *cobra.Command, name string) bool {
+	value, _ := cmd.Flags().GetBool(name)
+	return value
 }
 
 func init() {

@@ -10,6 +10,8 @@ services:
       - ./example:/app/config:ro
     environment:
       - GIN_MODE=release
+      # Supply this when bootstrapping accounts for an authenticated deployment.
+      - CARTOGRAPHER_ADMIN_TOKEN=${CARTOGRAPHER_ADMIN_TOKEN:-}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8081/healthz"]
