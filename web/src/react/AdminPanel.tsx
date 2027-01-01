@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Box, Button, Divider, Drawer, FormControl, FormLabel, IconButton, Input, Option, Select, Sheet, Stack, Switch, Tab, TabList, Tabs, Textarea, Tooltip, Typography } from '@mui/joy';
 import { useColorScheme } from '@mui/joy/styles';
 import type { NoteData } from '../shared/types.js';
@@ -6,11 +6,12 @@ import { getCacheKeys, invalidateCache, isNoteCacheEnabled, setNoteCacheEnabled 
 import { GetColor, SetColor, type ColorScope } from '../preferences/colors.js';
 import { RenderMarkdown } from '../shared/markdown.js';
 import { GetNoteSortMode, SetNoteSortMode, type NoteSortMode } from '../preferences/noteSort.js';
-import { EmptyAdminSession, GetAdminSession, GetNamespaces, RequestJSON, type AdminSession } from './api.js';
-import { AccessPanel } from './AccessPanel.js';
+import { EmptyAdminSession, GetAdminSession, GetNamespaces, RequestJSON, SessionChangedEvent, type AdminSession } from './api.js';
+import { AccountsPanel } from './AccountsPanel.js';
+import { NamespacePanel } from './NamespacePanel.js';
 
 type Template = { id: string; name: string; description?: string; body: string; tags?: string[] };
-type TabName = 'access' | 'templates' | 'namespaces' | 'colors';
+type TabName = 'accounts' | 'templates' | 'namespaces' | 'colors';
 
 // AdminPanel manages access, templates, namespaces, and browser preferences.
 export function AdminPanel({ notes, noteCount, cardStyle, onCardStyleChange, onSortChange, onSessionChange, onNamespaceChange, onColorChange }: {
@@ -25,10 +26,14 @@ export function AdminPanel({ notes, noteCount, cardStyle, onCardStyleChange, onS
 }): React.JSX.Element {
   const [open, setOpen] = useState(false);
   const [session, setSession] = useState<AdminSession>(EmptyAdminSession);
-  const [tab, setTab] = useState<TabName>('access');
+  const [tab, setTab] = useState<TabName>('accounts');
   const [sort, setSort] = useState<NoteSortMode>(GetNoteSortMode);
   const [templates, setTemplates] = useState<Template[]>([]);
   const [namespaces, setNamespaces] = useState<string[]>([]);
+  const namespaceRequest = useRef(0);
+  const [permissionOwner, setPermissionOwner] = useState('');
+  const namespaceEditing = useRef({ dirty: false, busy: false });
+  const OnNamespaceEditing = useCallback((dirty: boolean, busy: boolean) => { namespaceEditing.current = { dirty, busy }; }, []);
   const [editing, setEditing] = useState<Template | null>(null);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -44,11 +49,59 @@ export function AdminPanel({ notes, noteCount, cardStyle, onCardStyleChange, onS
     void GetAdminSession().then(value => { setSession(value); onSessionChange(value); }).catch(() => setStatus('Unable to check access session.'));
   }, [onSessionChange]);
 
+  async function RefreshNamespaces(): Promise<void> {
+    const request = ++namespaceRequest.current;
+    const values = await GetNamespaces();
+    if (request === namespaceRequest.current) setNamespaces(values);
+  }
+
   useEffect(() => {
     if (!open) return;
     if (session.canManageTemplates) void RequestJSON<{ templates: Template[] }>('/v1/admin/templates').then(value => setTemplates(value.templates || [])).catch(() => setStatus('Unable to load templates.'));
-    void GetNamespaces().then(setNamespaces).catch(() => setStatus('Unable to load namespaces.'));
-  }, [open, session.canManageTemplates]);
+    void RefreshNamespaces().catch(() => setStatus('Unable to load namespaces.'));
+  }, [open, session.canManageTemplates, session.user?.id, session.admin]);
+
+  function AcceptSession(next: AdminSession): void {
+    setSession(next); onSessionChange(next);
+    if (!next.user || (!next.admin && tab === 'namespaces') || (!next.canManageTemplates && tab === 'templates')) setTab('accounts');
+  }
+
+  // Every namespace mutation refreshes the browser, permission session and
+  // preference lists through this one path rather than separate delete handlers.
+  async function NamespaceChanged(deleted?: string): Promise<void> {
+    invalidateCache();
+    if (deleted) {
+      SetColor('namespace', deleted, null);
+      setNamespaces(current => current.filter(name => name !== deleted));
+      setColorVersion(current => current + 1);
+      onColorChange();
+    }
+    onNamespaceChange();
+    await Promise.all([RefreshNamespaces(), GetAdminSession().then(next => {
+      AcceptSession(next);
+      window.dispatchEvent(new window.CustomEvent(SessionChangedEvent, { detail: next }));
+    })]);
+  }
+
+  function CanLeaveNamespaces(): boolean {
+    return !namespaceEditing.current.busy && (!namespaceEditing.current.dirty || confirm('Discard unsaved permission changes?'));
+  }
+
+  function SelectTab(next: TabName): void {
+    if (tab === next || (tab === 'namespaces' && !CanLeaveNamespaces())) return;
+    setPermissionOwner('');
+    setTab(next);
+  }
+
+  function CloseSettings(): void {
+    if (tab === 'namespaces' && !CanLeaveNamespaces()) return;
+    setOpen(false);
+  }
+
+  function ManagePermissions(owner: string): void {
+    setPermissionOwner(owner);
+    setTab('namespaces');
+  }
 
   // EditTemplate fills the form with an existing template or clears it for a new one.
   function EditTemplate(template: Template | null): void {
@@ -76,16 +129,6 @@ export function AdminPanel({ notes, noteCount, cardStyle, onCardStyleChange, onS
     } catch { setStatus('Unable to delete template.'); }
   }
 
-  // DeleteNamespace removes a namespace and refreshes the desktop browser.
-  async function DeleteNamespace(namespace: string): Promise<void> {
-    if (!confirm(`Delete namespace “${namespace}” and all notes inside it?`)) return;
-    try {
-      await RequestJSON(`/v1/admin/namespaces/${encodeURIComponent(namespace)}`, { method: 'DELETE' });
-      invalidateCache(); SetColor('namespace', namespace, null);
-      setNamespaces(current => current.filter(value => value !== namespace)); onNamespaceChange(); setStatus('Namespace deleted.');
-    } catch { setStatus('Unable to delete namespace.'); }
-  }
-
   // ChangeColor writes a browser preference and refreshes card styling.
   function ChangeColor(scope: ColorScope, key: string, value: string | null): void {
     SetColor(scope, key, value); setColorVersion(current => current + 1); onColorChange();
@@ -99,14 +142,14 @@ export function AdminPanel({ notes, noteCount, cardStyle, onCardStyleChange, onS
 
   return <>
     <Tooltip title="Settings"><IconButton variant="outlined" className="joy-header-action" aria-label="Open settings" onClick={() => setOpen(true)}><i className="bi bi-sliders" /></IconButton></Tooltip>
-    <Drawer open={open} anchor="right" size="md" onClose={() => setOpen(false)} sx={{ '--Drawer-horizontalSize': '100vw' }}>
+    <Drawer open={open} anchor="right" size="md" onClose={CloseSettings} sx={{ '--Drawer-horizontalSize': '100vw' }}>
       <Sheet className="joy-tools" sx={{ height: '100%', overflowY: 'auto', p: 2.5 }}>
-        <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 2 }}><Typography level="h2" sx={{ flex: 1 }}>Settings</Typography><IconButton variant="plain" aria-label="Close settings" onClick={() => setOpen(false)}><i className="bi bi-x-lg" /></IconButton></Stack>
+        <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 2 }}><Typography level="h2" sx={{ flex: 1 }}>Settings</Typography><IconButton variant="plain" aria-label="Close settings" onClick={CloseSettings}><i className="bi bi-x-lg" /></IconButton></Stack>
         {status && <Alert color={status.startsWith('Unable') ? 'danger' : 'success'} sx={{ mb: 2 }}>{status}</Alert>}
-          <Tabs value={tab} onChange={(_, value) => { if (value) setTab(value as TabName); }}>
-            <TabList sx={{ overflowX: 'auto' }}>{['access', ...(session.admin ? ['namespaces'] : []), 'colors', ...(session.canManageTemplates ? ['templates'] : [])].map(value => <Tab key={value} value={value} sx={{ textTransform: 'capitalize' }}>{value === 'colors' ? 'Preferences' : value === 'access' ? 'Access' : value}</Tab>)}</TabList>
+          <Tabs value={tab} onChange={(_, value) => { if (value) SelectTab(value as TabName); }}>
+            <TabList sx={{ overflowX: 'auto' }}>{['accounts', ...(session.admin ? ['namespaces'] : []), 'colors', ...(session.canManageTemplates ? ['templates'] : [])].map(value => <Tab key={value} value={value} sx={{ textTransform: 'capitalize' }}>{value === 'colors' ? 'Preferences' : value === 'accounts' ? 'Accounts' : value === 'namespaces' ? 'Namespaces' : 'Templates'}</Tab>)}</TabList>
           </Tabs>
-          {tab === 'access' && <AccessPanel session={session} onSessionChange={next => { setSession(next); onSessionChange(next); if (!next.user) setTab('access'); }} onNamespaceChange={onNamespaceChange} />}
+          {tab === 'accounts' && <AccountsPanel session={session} onSessionChange={AcceptSession} onManagePermissions={ManagePermissions} />}
           {session.canManageTemplates && tab === 'templates' && <Stack component="details" spacing={2} sx={{ pt: 2 }}>
             <Typography component="summary" level="title-lg">Markdown templates</Typography>
             {templates.map(template => <Sheet key={template.id} variant="outlined" sx={{ p: 1.25, borderRadius: 'sm' }}><Stack direction="row" alignItems="center" spacing={1}><Typography level="title-sm" sx={{ flex: 1 }}>{template.name}</Typography><Button size="sm" variant="plain" onClick={() => EditTemplate(template)}>Edit</Button><Button size="sm" variant="plain" color="danger" onClick={() => void DeleteTemplate(template)}>Delete</Button></Stack>{template.description && <Typography level="body-sm">{template.description}</Typography>}</Sheet>)}
@@ -121,7 +164,7 @@ export function AdminPanel({ notes, noteCount, cardStyle, onCardStyleChange, onS
               <Stack direction="row" spacing={1}><Button type="submit">Save template</Button>{editing && <Button variant="outlined" color="neutral" onClick={() => EditTemplate(null)}>Cancel edit</Button>}</Stack>
             </Stack></Box>
           </Stack>}
-          {session.admin && tab === 'namespaces' && <Stack component="details" spacing={1.5} sx={{ pt: 2 }}><Typography component="summary" level="title-lg">Namespaces</Typography>{namespaces.map(value => <Sheet key={value} variant="outlined" sx={{ p: 1, borderRadius: 'sm' }}><Stack direction="row" alignItems="center"><Typography sx={{ flex: 1 }}>{value}</Typography><Button size="sm" variant="plain" color="danger" onClick={() => void DeleteNamespace(value)}>Delete</Button></Stack></Sheet>)}</Stack>}
+          {open && session.admin && tab === 'namespaces' && <NamespacePanel initialOwner={permissionOwner} readAuthRequired={session.readAuthRequired} onChanged={NamespaceChanged} onEditingChange={OnNamespaceEditing} />}
           {tab === 'colors' && <Stack className="joy-preferences" spacing={2} sx={{ pt: 2 }} data-color-version={colorVersion}>
             <Stack component="details" spacing={1.5}><Typography component="summary" level="title-lg">Appearance</Typography>
             <Sheet variant="outlined" sx={{ p: 1.5, borderRadius: 'sm' }}><Stack direction="row" alignItems="center" spacing={1}><i className={`bi bi-${mode === 'dark' ? 'moon-stars' : 'sun'}`} /><Typography sx={{ flex: 1 }}>Night mode</Typography><Switch checked={mode === 'dark'} onChange={event => setMode(event.target.checked ? 'dark' : 'light')} slotProps={{ input: { 'aria-label': 'Night mode' } }} /></Stack></Sheet>
