@@ -3,6 +3,7 @@ site_description: Self-hosted notes and knowledge base for development teams
 site_url: https://rjbrown57.github.io/cartographer/
 repo_url: https://github.com/rjbrown57/cartographer
 repo_name: rjbrown57/cartographer
+edit_uri: edit/main/docs/
 docs_dir: docs
 theme:
   name: readthedocs
