@@ -29,7 +29,7 @@ digraph RequestFlow {
         cache [label="In-memory read model\nNamespace cache + Bleve search index"];
 
         node [fillcolor="#fef4e2", color="#b99954"];
-        access [label="Shared access store\nUsers, sessions, keys, grants, audit"];
+        access [label="Shared access store\nUsers, sessions, keys, grants"];
         backend [label="Backend interface\nAdd / Delete / Get / archives"];
         db [shape=cylinder, style=filled, fillcolor="#fff1d6", label="BoltDB\ndata_store · meta · http_access"];
 
@@ -49,7 +49,7 @@ digraph RequestFlow {
         backend -> cache [label="after durable success", color="#24775e", fontcolor="#20634e"];
         read -> cache [label="query"];
         gin -> access [style=dashed, label="HTTP policy / accounts", color="#9a7935"];
-        auth -> access [style=dashed, label="gRPC policy / audit", color="#9a7935", constraint=false];
+        auth -> access [style=dashed, label="gRPC policy", color="#9a7935", constraint=false];
         access -> db [style=dashed, label="access state", color="#9a7935"];
     }
 

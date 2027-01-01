@@ -113,7 +113,7 @@ func grpcAuthInterceptor(authorizer *ui.GRPCAuthorizer, publicReads bool) grpc.U
 		}
 		response, err := handler(context.WithValue(ctx, grpcPrincipalKey{}, principal), request)
 		if err == nil {
-			authorizer.AuditMutation(principal, strings.TrimPrefix(strings.ToLower(info.FullMethod), "/cartographer.v1.cartographer/"), namespace)
+			authorizer.LogMutation(principal, strings.TrimPrefix(strings.ToLower(info.FullMethod), "/cartographer.v1.cartographer/"), namespace)
 		}
 		return response, err
 	}

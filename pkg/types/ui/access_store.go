@@ -13,7 +13,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	bolt "go.etcd.io/bbolt"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -77,16 +76,6 @@ type accessNamespace struct {
 	CreatorID string `json:"creatorId"`
 }
 
-type accessAuditEvent struct {
-	ID        string    `json:"id"`
-	Time      time.Time `json:"time"`
-	ActorID   string    `json:"actorId"`
-	ActorName string    `json:"actorName"`
-	Operation string    `json:"operation"`
-	Namespace string    `json:"namespace,omitempty"`
-	Target    string    `json:"target,omitempty"`
-}
-
 type accessState struct {
 	Users      map[string]storedUser      `json:"users"`
 	Services   map[string]storedService   `json:"services"`
@@ -94,7 +83,6 @@ type accessState struct {
 	Sessions   map[string]accessSession   `json:"sessions"`
 	Grants     []accessGrant              `json:"grants"`
 	Namespaces map[string]accessNamespace `json:"namespaces"`
-	Audit      []accessAuditEvent         `json:"audit"`
 }
 
 type accessStore struct {
@@ -118,7 +106,7 @@ var accessStateKey = []byte("state")
 
 // newAccessState initializes all maps so mutations can use them without nil checks.
 func newAccessState() accessState {
-	return accessState{Users: map[string]storedUser{}, Services: map[string]storedService{}, Keys: map[string]storedKey{}, Sessions: map[string]accessSession{}, Grants: []accessGrant{}, Namespaces: map[string]accessNamespace{}, Audit: []accessAuditEvent{}}
+	return accessState{Users: map[string]storedUser{}, Services: map[string]storedService{}, Keys: map[string]storedKey{}, Sessions: map[string]accessSession{}, Grants: []accessGrant{}, Namespaces: map[string]accessNamespace{}}
 }
 
 // openAccessStore loads HTTP auth state from the existing BoltDB handle.
@@ -167,11 +155,18 @@ func (s *accessStore) reloadLocked() error {
 		return err
 	}
 	next := newAccessState()
+	legacyAudit := false
 	if len(data) > 0 {
-		next = accessState{}
-		if err := json.Unmarshal(data, &next); err != nil {
+		// Decode older development snapshots without retaining audit events.
+		var snapshot struct {
+			accessState
+			Audit json.RawMessage `json:"audit"`
+		}
+		if err := json.Unmarshal(data, &snapshot); err != nil {
 			return err
 		}
+		next = snapshot.accessState
+		legacyAudit = len(snapshot.Audit) > 0
 	}
 	if next.Users == nil || next.Keys == nil || next.Sessions == nil || next.Namespaces == nil {
 		return errors.New("access state has missing maps")
@@ -182,10 +177,7 @@ func (s *accessStore) reloadLocked() error {
 	if next.Grants == nil {
 		next.Grants = []accessGrant{}
 	}
-	if next.Audit == nil {
-		next.Audit = []accessAuditEvent{}
-	}
-	if registerDataNamespaces(&next, namespaces) {
+	if registerDataNamespaces(&next, namespaces) || legacyAudit {
 		if err := s.persist(next); err != nil {
 			return err
 		}
@@ -287,9 +279,4 @@ func sortedUsers(state accessState) []accessUser {
 	}
 	slices.SortFunc(users, func(a, b accessUser) int { return strings.Compare(a.Username, b.Username) })
 	return users
-}
-
-// appendAudit records the verified actor separately from editable note metadata.
-func appendAudit(state *accessState, actor accessPrincipal, operation, namespace, target string) {
-	state.Audit = append(state.Audit, accessAuditEvent{ID: uuid.NewString(), Time: time.Now().UTC(), ActorID: actor.ID, ActorName: actor.Name, Operation: operation, Namespace: namespace, Target: target})
 }

@@ -39,12 +39,12 @@ func (a *accessManager) createAccessNamespace(c *gin.Context) {
 	}
 	defer a.lockNamespaceWrite(request.Namespace)()
 	namespace := accessNamespace{Name: request.Namespace, CreatorID: actor.ID}
-	if err := a.store.mutateAccessState(func(state *accessState) error {
+	if err := a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 		if _, exists := state.Namespaces[namespace.Name]; exists {
 			return errAccessConflict
 		}
 		state.Namespaces[namespace.Name] = namespace
-		appendAudit(state, actor, "namespace.create", namespace.Name, namespace.Name)
+		record(actor, "namespace.create", namespace.Name, namespace.Name)
 		return nil
 	}); err != nil {
 		accessError(c, err)
@@ -72,7 +72,7 @@ func (a *accessManager) updateNamespaceGrants(c *gin.Context) {
 			return
 		}
 	}
-	err := a.store.mutateAccessState(func(state *accessState) error {
+	err := a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 		// Validate every row before modifying any of them.
 		for name, role := range request.Permissions {
 			if _, exists := state.Namespaces[name]; !exists {
@@ -94,7 +94,7 @@ func (a *accessManager) updateNamespaceGrants(c *gin.Context) {
 				normalized, _ := normalizeGrantRole(role)
 				state.Grants = append(state.Grants, accessGrant{OwnerType: request.OwnerType, OwnerID: request.OwnerID, Namespace: name, Role: normalized})
 			}
-			appendAudit(state, actor, "grant.set."+role, name, request.OwnerID)
+			record(actor, "grant.set."+role, name, request.OwnerID)
 		}
 		return nil
 	})

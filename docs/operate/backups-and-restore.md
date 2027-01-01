@@ -1,6 +1,6 @@
 # Backup and restore
 
-Administrators can export and import the database through the HTTP admin API. Exports include namespaces, notes, templates, database metadata, and empty buckets. They also include persisted access configuration, user password hashes, API key hashes, and audit history; protect archives as sensitive data. They do not include configuration files, environment variables, or browser sessions.
+Administrators can export and import the database through the HTTP admin API. Exports include namespaces, notes, templates, database metadata, and empty buckets. They also include persisted access configuration, user password hashes, and API key hashes; protect archives as sensitive data. They do not include configuration files, environment variables, browser sessions, or access logs. Older archives with embedded audit history have that history discarded during import.
 
 ## Export
 

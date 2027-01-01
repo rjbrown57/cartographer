@@ -13,6 +13,7 @@ import (
 	proto "github.com/rjbrown57/cartographer/pkg/proto/cartographer/v1"
 	"github.com/rjbrown57/cartographer/pkg/types/config"
 	"github.com/rjbrown57/cartographer/pkg/types/ui"
+	bolt "go.etcd.io/bbolt"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -21,9 +22,9 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 )
 
-// TestSharedAccessStateKeepsRevocationAndAudit interleaves a real gRPC note mutation
+// TestSharedAccessStateKeepsRevocationWithoutAuditWrites interleaves a real gRPC note mutation
 // with HTTP service-key revocation against the same persisted BoltDB access state.
-func TestSharedAccessStateKeepsRevocationAndAudit(t *testing.T) {
+func TestSharedAccessStateKeepsRevocationWithoutAuditWrites(t *testing.T) {
 	t.Setenv("CARTOGRAPHER_ADMIN_TOKEN", "test-bootstrap-token")
 	c := newArchiveServer(t)
 	var err error
@@ -33,7 +34,7 @@ func TestSharedAccessStateKeepsRevocationAndAudit(t *testing.T) {
 	}
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	// Pause a request after authorization but before its successful audit append.
+	// Pause a request after authorization but before its successful operation log.
 	block := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
 		if add, ok := req.(*proto.CartographerAddRequest); ok && add.GetRequest().GetNotes()[0].GetId() == "in-flight" {
 			close(entered)
@@ -113,8 +114,31 @@ func TestSharedAccessStateKeepsRevocationAndAudit(t *testing.T) {
 		_, err := client.Add(ctx, &proto.CartographerAddRequest{Request: &proto.CartographerRequest{Namespace: "team", Notes: []*proto.Note{{Id: id, Title: id, Body: "test"}}}})
 		return err
 	}
+	// Public gRPC note mutations must not modify the persisted access snapshot.
+	accessSnapshot := func() []byte {
+		t.Helper()
+		var data []byte
+		if err := c.AccessDB().View(func(tx *bolt.Tx) error {
+			data = append([]byte(nil), tx.Bucket([]byte("http_access")).Get([]byte("state"))...)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(data, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := fields["audit"]; ok {
+			t.Fatal("audit history was persisted")
+		}
+		return data
+	}
+	before := accessSnapshot()
 	if err := add("first"); err != nil {
 		t.Fatal(err)
+	}
+	if !bytes.Equal(before, accessSnapshot()) {
+		t.Fatal("successful gRPC note mutation changed the access snapshot")
 	}
 	result := make(chan error, 1)
 	go func() { result <- add("in-flight") }()
@@ -124,35 +148,25 @@ func TestSharedAccessStateKeepsRevocationAndAudit(t *testing.T) {
 		t.Fatal("gRPC request failed to reach the authorized handler")
 	}
 	request(http.MethodDelete, "/v1/access/services/"+service.ID+"/keys/"+credential.Key.ID, "", http.StatusOK)
+	revoked := accessSnapshot()
 	close(release)
 	if err := <-result; err != nil {
 		t.Fatalf("already-authorized mutation should complete: %v", err)
 	}
 	if err := add("revoked"); status.Code(err) != codes.Unauthenticated {
-		t.Fatalf("revoked service key was restored by the in-flight audit: %v", err)
+		t.Fatalf("revoked service key was restored by the in-flight operation: %v", err)
 	}
 
-	state := request(http.MethodGet, "/v1/access/state", "", http.StatusOK)
-	var body struct {
-		Audit []struct {
-			ActorID   string `json:"actorId"`
-			Operation string `json:"operation"`
-		} `json:"audit"`
+	if !bytes.Equal(revoked, accessSnapshot()) {
+		t.Fatal("in-flight gRPC mutation changed persisted access state")
 	}
-	if err := json.Unmarshal(state.Body.Bytes(), &body); err != nil {
+	state := request(http.MethodGet, "/v1/access/state", "", http.StatusOK)
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(state.Body.Bytes(), &fields); err != nil {
 		t.Fatal(err)
 	}
-	adds, revocations := 0, 0
-	for _, event := range body.Audit {
-		if event.ActorID == service.ID && event.Operation == "add" {
-			adds++
-		}
-		if event.Operation == "service.key.revoke" {
-			revocations++
-		}
-	}
-	if adds != 2 || revocations != 1 {
-		t.Fatalf("shared audit lost operations: adds=%d revocations=%d", adds, revocations)
+	if _, ok := fields["audit"]; ok {
+		t.Fatal("access API returned audit history")
 	}
 	// Load a fresh authorizer from disk to verify the key stayed revoked durably.
 	reopened, err := ui.NewGRPCAuthorizer(&config.ServerConfig{}, c.AccessDB())

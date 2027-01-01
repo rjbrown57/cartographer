@@ -154,15 +154,13 @@ func (a *GRPCAuthorizer) LockNamespaceWrite(namespace string) func() {
 	return a.store.lockNamespaceWrite(namespace)
 }
 
-// AuditMutation records a successful gRPC mutation in the shared access audit trail.
-func (a *GRPCAuthorizer) AuditMutation(principal *GRPCPrincipal, operation, namespace string) {
-	if a == nil || principal == nil {
+// LogMutation records a successful public gRPC mutation without writing access state.
+// Internal HTTP operations are already logged with their actual HTTP actor.
+func (a *GRPCAuthorizer) LogMutation(principal *GRPCPrincipal, operation, namespace string) {
+	if a == nil || principal == nil || principal.Type == "internal" {
 		return
 	}
-	_ = a.store.mutateAccessState(func(state *accessState) error {
-		appendAudit(state, *principal, operation, namespace, "")
-		return nil
-	})
+	logAccessEvent(*principal, operation, namespace, "")
 }
 
 // A missing role is a writer grant from earlier Cartographer versions.
