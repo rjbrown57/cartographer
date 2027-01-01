@@ -3,7 +3,7 @@ import test from 'node:test';
 import { JSDOM } from 'jsdom';
 import { setTimeout as delay } from 'node:timers/promises';
 
-test('Accounts links to shared namespace permissions and namespace lifecycle stays in sync', async () => {
+test('Accounts stays separate from namespace permissions and namespace lifecycle stays in sync', async () => {
     const { window } = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://cartographer.test/?namespace=default', pretendToBeVisual: true });
     window.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
     window.matchMedia = () => ({ matches:false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} });
@@ -79,15 +79,19 @@ test('Accounts links to shared namespace permissions and namespace lifecycle sta
         labelled('Open settings').click();
         await waitFor(()=>tab('Accounts') && tab('Namespaces'),'separate tabs');
         assert.equal(tab('Access'),undefined);
-        await waitFor(()=>button('Manage permissions'),'account management loaded');
+        await waitFor(()=>[...document.querySelectorAll('summary')].some(el=>el.textContent.trim()==='Users') && document.body.textContent.includes('Alice (@alice)'),'account management loaded');
         assert.equal(labelled('New namespace'),null,'Accounts has no duplicate namespace creation');
         assert.equal(button('Delete namespace'),undefined,'Accounts has no namespace deletion');
-        const users = [...document.querySelectorAll('summary')].find(el=>el.textContent.trim()==='Users');
-        users.parentElement.open=true;
-        const aliceCard = [...document.querySelectorAll('.MuiTypography-root')].find(el=>el.textContent==='Alice (@alice)' && el.closest('.MuiSheet-root'));
-        assert.ok(aliceCard);
-        aliceCard.closest('.MuiSheet-root').querySelectorAll('button').forEach(el=>{if(el.textContent==='Manage permissions') el.click();});
-        await waitFor(()=>labelled('Grant owner')?.value==='user:alice' && labelled('Writer access to private'),'account link opens selected grant owner');
+        assert.equal(button('Manage permissions'),undefined,'Accounts has no direct permissions shortcuts');
+        assert.equal(button('Namespaces'),tab('Namespaces'),'only the top-level Namespaces tab navigates to namespace settings');
+        tab('Namespaces').click();
+        await waitFor(()=>button('By account'),'namespace management loaded');
+        button('By account').click();
+        await waitFor(()=>labelled('Grant owner'),'account selector');
+        const owner = labelled('Grant owner');
+        owner.value='user:alice';
+        owner.dispatchEvent(new window.Event('change',{bubbles:true}));
+        await waitFor(()=>labelled('Writer access to private'),'selected grant owner');
         labelled('Writer access to private').click();
         await waitFor(canSave,'grant changed');
         assert.equal(labelled('Reader access to private').disabled,true,'Writer implies Reader');

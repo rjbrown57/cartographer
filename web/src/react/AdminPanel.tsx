@@ -31,7 +31,6 @@ export function AdminPanel({ notes, noteCount, cardStyle, onCardStyleChange, onS
   const [templates, setTemplates] = useState<Template[]>([]);
   const [namespaces, setNamespaces] = useState<string[]>([]);
   const namespaceRequest = useRef(0);
-  const [permissionOwner, setPermissionOwner] = useState('');
   const namespaceEditing = useRef({ dirty: false, busy: false });
   const OnNamespaceEditing = useCallback((dirty: boolean, busy: boolean) => { namespaceEditing.current = { dirty, busy }; }, []);
   const [editing, setEditing] = useState<Template | null>(null);
@@ -89,18 +88,12 @@ export function AdminPanel({ notes, noteCount, cardStyle, onCardStyleChange, onS
 
   function SelectTab(next: TabName): void {
     if (tab === next || (tab === 'namespaces' && !CanLeaveNamespaces())) return;
-    setPermissionOwner('');
     setTab(next);
   }
 
   function CloseSettings(): void {
     if (tab === 'namespaces' && !CanLeaveNamespaces()) return;
     setOpen(false);
-  }
-
-  function ManagePermissions(owner: string): void {
-    setPermissionOwner(owner);
-    setTab('namespaces');
   }
 
   // EditTemplate fills the form with an existing template or clears it for a new one.
@@ -149,7 +142,7 @@ export function AdminPanel({ notes, noteCount, cardStyle, onCardStyleChange, onS
           <Tabs value={tab} onChange={(_, value) => { if (value) SelectTab(value as TabName); }}>
             <TabList sx={{ overflowX: 'auto' }}>{['accounts', ...(session.admin ? ['namespaces'] : []), 'colors', ...(session.canManageTemplates ? ['templates'] : [])].map(value => <Tab key={value} value={value} sx={{ textTransform: 'capitalize' }}>{value === 'colors' ? 'Preferences' : value === 'accounts' ? 'Accounts' : value === 'namespaces' ? 'Namespaces' : 'Templates'}</Tab>)}</TabList>
           </Tabs>
-          {tab === 'accounts' && <AccountsPanel session={session} onSessionChange={AcceptSession} onManagePermissions={ManagePermissions} />}
+          {tab === 'accounts' && <AccountsPanel session={session} onSessionChange={AcceptSession} />}
           {session.canManageTemplates && tab === 'templates' && <Stack component="details" spacing={2} sx={{ pt: 2 }}>
             <Typography component="summary" level="title-lg">Markdown templates</Typography>
             {templates.map(template => <Sheet key={template.id} variant="outlined" sx={{ p: 1.25, borderRadius: 'sm' }}><Stack direction="row" alignItems="center" spacing={1}><Typography level="title-sm" sx={{ flex: 1 }}>{template.name}</Typography><Button size="sm" variant="plain" onClick={() => EditTemplate(template)}>Edit</Button><Button size="sm" variant="plain" color="danger" onClick={() => void DeleteTemplate(template)}>Delete</Button></Stack>{template.description && <Typography level="body-sm">{template.description}</Typography>}</Sheet>)}
@@ -164,7 +157,7 @@ export function AdminPanel({ notes, noteCount, cardStyle, onCardStyleChange, onS
               <Stack direction="row" spacing={1}><Button type="submit">Save template</Button>{editing && <Button variant="outlined" color="neutral" onClick={() => EditTemplate(null)}>Cancel edit</Button>}</Stack>
             </Stack></Box>
           </Stack>}
-          {open && session.admin && tab === 'namespaces' && <NamespacePanel initialOwner={permissionOwner} readAuthRequired={session.readAuthRequired} onChanged={NamespaceChanged} onEditingChange={OnNamespaceEditing} />}
+          {open && session.admin && tab === 'namespaces' && <NamespacePanel readAuthRequired={session.readAuthRequired} onChanged={NamespaceChanged} onEditingChange={OnNamespaceEditing} />}
           {tab === 'colors' && <Stack className="joy-preferences" spacing={2} sx={{ pt: 2 }} data-color-version={colorVersion}>
             <Stack component="details" spacing={1.5}><Typography component="summary" level="title-lg">Appearance</Typography>
             <Sheet variant="outlined" sx={{ p: 1.5, borderRadius: 'sm' }}><Stack direction="row" alignItems="center" spacing={1}><i className={`bi bi-${mode === 'dark' ? 'moon-stars' : 'sun'}`} /><Typography sx={{ flex: 1 }}>Night mode</Typography><Switch checked={mode === 'dark'} onChange={event => setMode(event.target.checked ? 'dark' : 'light')} slotProps={{ input: { 'aria-label': 'Night mode' } }} /></Stack></Sheet>
