@@ -13,7 +13,7 @@ func ValidateArchiveAccess(snapshot *backend.Snapshot) error {
 	return visitArchiveAccess(snapshot, false)
 }
 
-// SanitizeArchiveAccess strips all browser sessions from an exported or incoming access snapshot.
+// SanitizeArchiveAccess strips browser sessions and legacy audit history from an exported or incoming access snapshot.
 // This also protects imports of archives produced before sessions were excluded.
 func SanitizeArchiveAccess(snapshot *backend.Snapshot) error {
 	return visitArchiveAccess(snapshot, true)
@@ -38,7 +38,7 @@ func visitArchiveAccess(snapshot *backend.Snapshot, clearSessions bool) error {
 			return fmt.Errorf("%w: invalid access state JSON", backend.ErrInvalidArchive)
 		}
 		// Match the live access loader's required maps. Older snapshots may omit
-		// services, grants and audit, which reloadLocked initializes on load.
+		// services and grants, which reloadLocked initializes on load. Legacy audit data is ignored.
 		if state.Users == nil || state.Keys == nil || state.Sessions == nil || state.Namespaces == nil {
 			return fmt.Errorf("%w: access state has missing maps", backend.ErrInvalidArchive)
 		}

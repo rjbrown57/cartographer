@@ -167,7 +167,7 @@ func (a *accessManager) bootstrapAccess(c *gin.Context) {
 	if user.Name == "" {
 		user.Name = username
 	}
-	err = a.store.mutateAccessState(func(state *accessState) error {
+	err = a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 		if len(state.Users) > 0 {
 			return errAccessConflict
 		}
@@ -175,7 +175,7 @@ func (a *accessManager) bootstrapAccess(c *gin.Context) {
 		now := time.Now().UTC()
 		pruneExpiredAccessSessions(state, now)
 		state.Sessions[credentialHash(token)] = accessSession{Hash: credentialHash(token), UserID: user.ID, CreatedAt: now}
-		appendAudit(state, accessPrincipal{Type: "user", ID: user.ID, Name: user.Name, Admin: true}, "access.bootstrap", "", user.ID)
+		record(accessPrincipal{Type: "user", ID: user.ID, Name: user.Name, Admin: true}, "access.bootstrap", "", user.ID)
 		return nil
 	})
 	if err != nil {
@@ -216,7 +216,7 @@ func (a *accessManager) loginAccess(c *gin.Context) {
 		return
 	}
 	a.recordLoginAttempt(attemptKey, true)
-	err = a.store.mutateAccessState(func(state *accessState) error {
+	err = a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 		current, ok := activeUser(*state, user.ID, time.Now())
 		if !ok || current.PasswordHash != user.PasswordHash {
 			return errAccessForbidden
@@ -225,7 +225,7 @@ func (a *accessManager) loginAccess(c *gin.Context) {
 		pruneExpiredAccessSessions(state, now)
 		state.Sessions[credentialHash(token)] = accessSession{Hash: credentialHash(token), UserID: user.ID, CreatedAt: now}
 		user = current
-		appendAudit(state, accessPrincipal{Type: "user", ID: user.ID, Name: user.Name}, "access.login", "", user.ID)
+		record(accessPrincipal{Type: "user", ID: user.ID, Name: user.Name}, "access.login", "", user.ID)
 		return nil
 	})
 	if err != nil {
@@ -277,8 +277,6 @@ func (a *accessManager) getAccessState(c *gin.Context) {
 			services = append(services, service.accessService)
 		}
 		response["services"] = services
-		start := max(0, len(a.store.state.Audit)-100)
-		response["audit"] = a.store.state.Audit[start:]
 	} else {
 		response["grants"] = slices.Collect(func(yield func(accessGrant) bool) {
 			for _, grant := range a.store.state.Grants {
@@ -311,7 +309,7 @@ func (a *accessManager) changeAccessPassword(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
-	err = a.store.mutateAccessState(func(state *accessState) error {
+	err = a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 		user, ok := state.Users[actor.ID]
 		if !ok || !validPassword(user, request.CurrentPassword, time.Now()) {
 			return errAccessForbidden
@@ -324,7 +322,7 @@ func (a *accessManager) changeAccessPassword(c *gin.Context) {
 				delete(state.Sessions, id)
 			}
 		}
-		appendAudit(state, actor, "access.password.change", "", actor.ID)
+		record(actor, "access.password.change", "", actor.ID)
 		return nil
 	})
 	if err != nil {
@@ -356,12 +354,12 @@ func (a *accessManager) createAccessUser(c *gin.Context) {
 	if user.Name == "" {
 		user.Name = user.Username
 	}
-	err = a.store.mutateAccessState(func(state *accessState) error {
+	err = a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 		if usernameExists(*state, user.Username) {
 			return errAccessConflict
 		}
 		state.Users[user.ID] = user
-		appendAudit(state, actor, "user.create", "", user.ID)
+		record(actor, "user.create", "", user.ID)
 		return nil
 	})
 	if err != nil {
@@ -405,7 +403,7 @@ func (a *accessManager) updateAccessUser(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid user payload"})
 		return
 	}
-	err := a.store.mutateAccessState(func(state *accessState) error {
+	err := a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 		user, ok := state.Users[c.Param("id")]
 		if !ok {
 			return errAccessNotFound
@@ -423,7 +421,7 @@ func (a *accessManager) updateAccessUser(c *gin.Context) {
 		if durableAdminCount(*state) == 0 {
 			return errAccessForbidden
 		}
-		appendAudit(state, actor, "user.update", "", user.ID)
+		record(actor, "user.update", "", user.ID)
 		return nil
 	})
 	if err != nil {
@@ -433,10 +431,10 @@ func (a *accessManager) updateAccessUser(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
-// deleteAccessUser removes an account and credentials but preserves audit snapshots.
+// deleteAccessUser removes an account and credentials.
 func (a *accessManager) deleteAccessUser(c *gin.Context) {
 	actor := currentActor(c)
-	err := a.store.mutateAccessState(func(state *accessState) error {
+	err := a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 		user, ok := state.Users[c.Param("id")]
 		if !ok {
 			return errAccessNotFound
@@ -459,7 +457,7 @@ func (a *accessManager) deleteAccessUser(c *gin.Context) {
 			}
 		}
 		state.Grants = slices.DeleteFunc(state.Grants, func(grant accessGrant) bool { return grant.OwnerType == "user" && grant.OwnerID == user.ID })
-		appendAudit(state, actor, "user.delete", "", user.ID)
+		record(actor, "user.delete", "", user.ID)
 		return nil
 	})
 	if err != nil {
@@ -485,7 +483,7 @@ func (a *accessManager) resetAccessPassword(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
-	err = a.store.mutateAccessState(func(state *accessState) error {
+	err = a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 		user, ok := state.Users[c.Param("id")]
 		if !ok {
 			return errAccessNotFound
@@ -506,7 +504,7 @@ func (a *accessManager) resetAccessPassword(c *gin.Context) {
 				delete(state.Keys, id)
 			}
 		}
-		appendAudit(state, actor, "user.password.reset", "", user.ID)
+		record(actor, "user.password.reset", "", user.ID)
 		return nil
 	})
 	if err != nil {
@@ -538,7 +536,7 @@ func (a *accessManager) addAccessGrant(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "An explicit namespace name is required; regex grants are no longer supported"})
 		return
 	}
-	err := a.store.mutateAccessState(func(state *accessState) error {
+	err := a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 		if err := validateGrantOwner(state, grant.OwnerType, grant.OwnerID, grant.Role); err != nil {
 			return err
 		}
@@ -551,10 +549,10 @@ func (a *accessManager) addAccessGrant(c *gin.Context) {
 		}
 		if _, exists := state.Namespaces[grant.Namespace]; !exists {
 			state.Namespaces[grant.Namespace] = accessNamespace{Name: grant.Namespace, CreatorID: actor.ID}
-			appendAudit(state, actor, "namespace.create", grant.Namespace, grant.Namespace)
+			record(actor, "namespace.create", grant.Namespace, grant.Namespace)
 		}
 		state.Grants = append(state.Grants, grant)
-		appendAudit(state, actor, "grant.add", grant.Namespace, grant.OwnerID)
+		record(actor, "grant.add", grant.Namespace, grant.OwnerID)
 		return nil
 	})
 	if err != nil {
@@ -577,7 +575,7 @@ func (a *accessManager) deleteAccessGrant(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid grant role"})
 		return
 	}
-	err := a.store.mutateAccessState(func(state *accessState) error {
+	err := a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 		before := len(state.Grants)
 		state.Grants = slices.DeleteFunc(state.Grants, func(grant accessGrant) bool {
 			normalized, valid := normalizeGrantRole(grant.Role)
@@ -586,7 +584,7 @@ func (a *accessManager) deleteAccessGrant(c *gin.Context) {
 		if len(state.Grants) == before {
 			return errAccessNotFound
 		}
-		appendAudit(state, actor, "grant.delete", namespace, ownerID)
+		record(actor, "grant.delete", namespace, ownerID)
 		return nil
 	})
 	if err != nil {
@@ -620,12 +618,12 @@ func (a *accessManager) issueAccessKey(c *gin.Context) {
 		return
 	}
 	key := storedKey{accessKey: accessKey{ID: uuid.NewString(), OwnerType: request.OwnerType, OwnerID: request.OwnerID, Name: strings.TrimSpace(request.Name), ExpiresAt: request.ExpiresAt, CreatedAt: time.Now().UTC()}, Hash: credentialHash(secret)}
-	err = a.store.mutateAccessState(func(state *accessState) error {
+	err = a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 		if _, ok := state.Users[key.OwnerID]; !ok {
 			return errAccessNotFound
 		}
 		state.Keys[key.ID] = key
-		appendAudit(state, actor, "key.issue", "", key.ID)
+		record(actor, "key.issue", "", key.ID)
 		return nil
 	})
 	if err != nil {
@@ -638,7 +636,7 @@ func (a *accessManager) issueAccessKey(c *gin.Context) {
 // revokeAccessKey removes one key owned by the caller or any key for an admin.
 func (a *accessManager) revokeAccessKey(c *gin.Context) {
 	actor := currentActor(c)
-	err := a.store.mutateAccessState(func(state *accessState) error {
+	err := a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 		key, ok := state.Keys[c.Param("id")]
 		if !ok {
 			return errAccessNotFound
@@ -647,7 +645,7 @@ func (a *accessManager) revokeAccessKey(c *gin.Context) {
 			return errAccessForbidden
 		}
 		delete(state.Keys, key.ID)
-		appendAudit(state, actor, "key.revoke", "", key.ID)
+		record(actor, "key.revoke", "", key.ID)
 		return nil
 	})
 	if err != nil {
@@ -660,7 +658,7 @@ func (a *accessManager) revokeAccessKey(c *gin.Context) {
 // revokeAccessUserKeys revokes every personal API key for one account.
 func (a *accessManager) revokeAccessUserKeys(c *gin.Context) {
 	actor := currentActor(c)
-	err := a.store.mutateAccessState(func(state *accessState) error {
+	err := a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 		if _, ok := state.Users[c.Param("id")]; !ok {
 			return errAccessNotFound
 		}
@@ -669,7 +667,7 @@ func (a *accessManager) revokeAccessUserKeys(c *gin.Context) {
 				delete(state.Keys, id)
 			}
 		}
-		appendAudit(state, actor, "key.revoke.all", "", c.Param("id"))
+		record(actor, "key.revoke.all", "", c.Param("id"))
 		return nil
 	})
 	if err != nil {
@@ -699,14 +697,14 @@ func (a *accessManager) createAccessService(c *gin.Context) {
 		return
 	}
 	service := storedService{accessService: accessService{ID: uuid.NewString(), Name: strings.TrimSpace(request.Name), CreatedAt: time.Now().UTC()}}
-	err := a.store.mutateAccessState(func(state *accessState) error {
+	err := a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 		for _, existing := range state.Services {
 			if strings.EqualFold(existing.Name, service.Name) {
 				return errAccessConflict
 			}
 		}
 		state.Services[service.ID] = service
-		appendAudit(state, actor, "service.create", "", service.ID)
+		record(actor, "service.create", "", service.ID)
 		return nil
 	})
 	if err != nil {
@@ -720,7 +718,7 @@ func (a *accessManager) createAccessService(c *gin.Context) {
 func (a *accessManager) deleteAccessService(c *gin.Context) {
 	actor := currentActor(c)
 	id := c.Param("id")
-	err := a.store.mutateAccessState(func(state *accessState) error {
+	err := a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 		if _, ok := state.Services[id]; !ok {
 			return errAccessNotFound
 		}
@@ -731,7 +729,7 @@ func (a *accessManager) deleteAccessService(c *gin.Context) {
 			}
 		}
 		state.Grants = slices.DeleteFunc(state.Grants, func(grant accessGrant) bool { return grant.OwnerType == "service" && grant.OwnerID == id })
-		appendAudit(state, actor, "service.delete", "", id)
+		record(actor, "service.delete", "", id)
 		return nil
 	})
 	if err != nil {
@@ -758,12 +756,12 @@ func (a *accessManager) issueAccessServiceKey(c *gin.Context) {
 		return
 	}
 	key := storedKey{accessKey: accessKey{ID: uuid.NewString(), OwnerType: "service", OwnerID: c.Param("id"), Name: strings.TrimSpace(request.Name), ExpiresAt: request.ExpiresAt, CreatedAt: time.Now().UTC()}, Hash: credentialHash(secret)}
-	err = a.store.mutateAccessState(func(state *accessState) error {
+	err = a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 		if _, ok := state.Services[key.OwnerID]; !ok {
 			return errAccessNotFound
 		}
 		state.Keys[key.ID] = key
-		appendAudit(state, actor, "service.key.issue", "", key.ID)
+		record(actor, "service.key.issue", "", key.ID)
 		return nil
 	})
 	if err != nil {
@@ -776,13 +774,13 @@ func (a *accessManager) issueAccessServiceKey(c *gin.Context) {
 // revokeAccessServiceKey revokes one credential owned by a service principal.
 func (a *accessManager) revokeAccessServiceKey(c *gin.Context) {
 	actor := currentActor(c)
-	err := a.store.mutateAccessState(func(state *accessState) error {
+	err := a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 		key, ok := state.Keys[c.Param("keyId")]
 		if !ok || key.OwnerType != "service" || key.OwnerID != c.Param("id") {
 			return errAccessNotFound
 		}
 		delete(state.Keys, key.ID)
-		appendAudit(state, actor, "service.key.revoke", "", key.ID)
+		record(actor, "service.key.revoke", "", key.ID)
 		return nil
 	})
 	if err != nil {

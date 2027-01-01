@@ -62,3 +62,9 @@ cartographer client access service grant <service-id> --namespace production
 ```
 
 The CLI access commands authenticate with the administrator account using its `--web-url`, `--username`, and `--password` flags, and attempt to revoke their temporary login session when the command completes, including after a failed operation. If logout fails or the process is interrupted, the server-side session expiry still applies. `Add` and `Delete` require a matching service grant. `Get` and `StreamGet` require a service or personal API key with reader or writer permission, unless the namespace is explicitly public. Streams revalidate credentials and current grants before every response and at least every five seconds while idle. Personal keys do not authorize gRPC mutations. `Ping` remains public.
+
+## Access logs
+
+Successful sign-ins, credential and grant changes, administrative operations, and authenticated writes are recorded as structured `access` events through the application logger, not in BoltDB. Events contain operation and actor identifiers, and namespace/target identifiers when relevant, but not passwords, API keys, session tokens or note bodies. HTTP requests through the private gRPC transport are logged with their HTTP actor instead of duplicating the internal RPC.
+
+Use your container runtime's log rotation or external log collection and retention settings. Database backups do not include access logs. Older development snapshots discard the historical audit field on load; BoltDB can reuse the freed pages, but its existing file may not shrink without compaction.

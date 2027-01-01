@@ -303,7 +303,7 @@ func (a *accessManager) requireAccessAdmin() gin.HandlerFunc {
 		}
 		c.Set("accessActor", *actor)
 		c.Next()
-		a.auditSuccess(c, *actor, "admin."+strings.ToLower(c.Request.Method), "", c.FullPath())
+		logAccessSuccess(c, *actor, "admin."+strings.ToLower(c.Request.Method), "", c.FullPath())
 	}
 }
 
@@ -320,7 +320,7 @@ func (a *accessManager) requireTemplateWriter() gin.HandlerFunc {
 		}
 		c.Set("accessActor", *actor)
 		c.Next()
-		a.auditSuccess(c, *actor, "template."+strings.ToLower(c.Request.Method), "", c.Param("id"))
+		logAccessSuccess(c, *actor, "template."+strings.ToLower(c.Request.Method), "", c.Param("id"))
 	}
 }
 
@@ -377,7 +377,7 @@ func (a *accessManager) requireNoteWriter(_ *client.CartographerClient) gin.Hand
 		c.Set("accessActor", *actor)
 		c.Next()
 		if c.Writer.Status() < 400 {
-			a.auditSuccess(c, *actor, "note."+strings.ToLower(c.Request.Method), namespace, target)
+			logAccessSuccess(c, *actor, "note."+strings.ToLower(c.Request.Method), namespace, target)
 		}
 	}
 }
@@ -403,23 +403,19 @@ func (a *accessManager) requireNamespaceDelete() gin.HandlerFunc {
 		c.Set("accessActor", *actor)
 		c.Next()
 		if c.Writer.Status() < 400 {
-			_ = a.store.mutateAccessState(func(state *accessState) error {
+			_ = a.store.mutateAccessStateLogged(func(state *accessState, record accessLogRecorder) error {
 				delete(state.Namespaces, namespace)
 				state.Grants = slices.DeleteFunc(state.Grants, func(grant accessGrant) bool { return grant.Namespace == namespace })
-				appendAudit(state, *actor, "namespace.delete", namespace, namespace)
+				record(*actor, "namespace.delete", namespace, namespace)
 				return nil
 			})
 		}
 	}
 }
 
-// auditSuccess persists successful HTTP changes with a verified actor snapshot.
-func (a *accessManager) auditSuccess(c *gin.Context, actor accessPrincipal, operation, namespace, target string) {
-	if c.Writer.Status() >= 400 {
-		return
+// logAccessSuccess records successful HTTP operations without touching access state.
+func logAccessSuccess(c *gin.Context, actor accessPrincipal, operation, namespace, target string) {
+	if c.Writer.Status() < 400 {
+		logAccessEvent(actor, operation, namespace, target)
 	}
-	_ = a.store.mutateAccessState(func(state *accessState) error {
-		appendAudit(state, actor, operation, namespace, target)
-		return nil
-	})
 }

@@ -91,6 +91,21 @@ func TestArchiveBrowserSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Older development snapshots included both browser sessions and access history.
+	for i := range raw.Buckets {
+		if string(raw.Buckets[i].Name) != "http_access" {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw.Buckets[i].Values[0].Value, &fields); err != nil {
+			t.Fatal(err)
+		}
+		fields["audit"] = json.RawMessage(`[{"operation":"access.login","actorId":"legacy"}]`)
+		raw.Buckets[i].Values[0].Value, err = json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	var legacy bytes.Buffer
 	if err := backend.WriteArchive(&legacy, raw); err != nil {
 		t.Fatal(err)
@@ -139,6 +154,7 @@ func TestArchiveBrowserSessions(t *testing.T) {
 			if archiveAccessSession(targetRouter, sourceCookie) {
 				t.Fatal("import restored an archived session")
 			}
+			assertNoArchivedAudit(t, target)
 			if got := archiveAccessSession(targetRouter, targetCookie); got != (mode == "merge") {
 				t.Fatalf("existing session active=%t after %s", got, mode)
 			}
@@ -155,10 +171,34 @@ func TestArchiveBrowserSessions(t *testing.T) {
 	if _, err := target.Import(bytes.NewReader(legacy.Bytes()), "merge"); err != nil {
 		t.Fatal(err)
 	}
+	assertNoArchivedAudit(t, target)
 	targetRouter := ui.NewGinServer(nil, &config.WebConfig{}, target)
 	if archiveAccessSession(targetRouter, sourceCookie) {
 		t.Fatal("merge imported an archived session into an empty access store")
 	}
+}
+
+// assertNoArchivedAudit checks raw persisted access data after importing a legacy archive.
+func assertNoArchivedAudit(t *testing.T, c *CartographerServer) {
+	t.Helper()
+	snapshot, err := c.Backend.(backend.ArchiveBackend).Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bucket := range snapshot.Buckets {
+		if string(bucket.Name) != "http_access" {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(bucket.Values[0].Value, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := fields["audit"]; ok {
+			t.Fatal("legacy audit history was imported")
+		}
+		return
+	}
+	t.Fatal("access configuration missing")
 }
 
 // TestImportRejectsMalformedAccessState verifies malformed incoming or staged access data rolls back.

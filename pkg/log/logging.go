@@ -56,3 +56,8 @@ func Errorf(format string, v ...any) {
 func Fatalf(format string, v ...any) {
 	log.Fatalf(format, v...)
 }
+
+// InfoFields writes a structured event through the configured application logger.
+func InfoFields(message string, fields map[string]any) {
+	log.WithFields(logrus.Fields(fields)).Info(message)
+}
