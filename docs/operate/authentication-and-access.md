@@ -16,7 +16,7 @@ Authorization: Bearer <key>
 
 Instance administrators can see all namespaces. Other users and service principals can only read namespaces granted to them or explicitly made public. Personal API keys inherit their owner's access. Service keys may read HTTP and gRPC data; they cannot mutate HTTP data or administer the instance.
 
-In **Settings → Namespaces → By account**, choose a user, service, or **Anonymous (public read access)**, then check Reader or Writer beside each known namespace and select **Save permissions**. Alternatively, select **By namespace** to see and edit all accounts for a single namespace. Select **Manage permissions** beside a user or service account in **Settings → Accounts** to jump to its grants:
+In **Settings → Namespaces → By account**, choose a user, service, or **Anonymous (public read access)**, then check Reader or Writer beside each known namespace and select **Save permissions**. Alternatively, select **By namespace** to see and edit all accounts for a single namespace. Account and credential management remains separate in **Settings → Accounts**:
 
 | Role | Read notes, tags, search | Write notes |
 | --- | --- | --- |

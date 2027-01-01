@@ -45,14 +45,14 @@ function PermissionTable({ rows, heading, changes, busy, onChange }: {
 }
 
 // NamespacePanel is the single settings entry point for namespace lifecycle and grants.
-export function NamespacePanel({ initialOwner, readAuthRequired, onChanged, onEditingChange }: {
-  initialOwner: string; readAuthRequired: boolean;
+export function NamespacePanel({ readAuthRequired, onChanged, onEditingChange }: {
+  readAuthRequired: boolean;
   onChanged: (deleted?: string) => Promise<void>;
   onEditingChange: (dirty: boolean, busy: boolean) => void;
 }): React.JSX.Element {
   const [state, setState] = useState<AccessState | null>(null);
-  const [view, setView] = useState<'namespace' | 'account'>(initialOwner ? 'account' : 'namespace');
-  const [owner, setOwner] = useState(initialOwner);
+  const [view, setView] = useState<'namespace' | 'account'>('namespace');
+  const [owner, setOwner] = useState('');
   const [namespace, setNamespace] = useState('');
   const [search, setSearch] = useState('');
   const [newNamespace, setNewNamespace] = useState('');
