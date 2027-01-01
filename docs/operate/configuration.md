@@ -6,7 +6,7 @@ For the complete field shape, see the [configuration reference](../reference/con
 
 ## Bootstrap administrator
 
-Set the web bootstrap token in YAML or with `CARTOGRAPHER_ADMIN_TOKEN`. On first use, enter the token in **Settings → Access** to create the first administrator. The bootstrap token stops authenticating after the first administrator is created.
+Set the web bootstrap token in YAML or with `CARTOGRAPHER_ADMIN_TOKEN`. On first use, enter the token in **Settings → Accounts** to create the first administrator. The bootstrap token stops authenticating after the first administrator is created.
 
 ## gRPC TLS
 
@@ -14,7 +14,7 @@ The gRPC listener accepts certificate and key paths under the server TLS configu
 
 ## Read and gRPC authentication
 
-Namespace data reads require reader or writer grants by default on both HTTP and gRPC. To publish only selected namespaces without sign-in, grant the built-in Anonymous owner reader access in Settings → Access. A trusted installation can intentionally make its data public without disabling write authorization:
+Namespace data reads require reader or writer grants by default on both HTTP and gRPC. To publish only selected namespaces without sign-in, grant the built-in Anonymous account reader access in Settings → Namespaces. A trusted installation can intentionally make its data public without disabling write authorization:
 
 ```yaml
 cartographer:

@@ -4,7 +4,7 @@ Cartographer separates authentication from authorization and applies permissions
 
 ## Browser and HTTP access
 
-When no public namespaces are granted, the browser presents sign-in or first-administrator bootstrap before loading notes. Administrators create additional local accounts in **Settings → Access**. Users authenticate through browser sessions or personal API keys. Personal keys are displayed once when issued and inherit the user's current namespace permissions.
+When no public namespaces are granted, the browser presents sign-in or first-administrator bootstrap before loading notes. Administrators create additional local accounts in **Settings → Accounts**. Users authenticate through browser sessions or personal API keys. Personal keys are displayed once when issued and inherit the user's current namespace permissions.
 
 Browser sessions expire 24 hours after sign-in, including sessions issued before the expiry policy was introduced. Logging out revokes the current session immediately. Cookie-authenticated browser mutations use the same-origin session and request-verification protections. API clients send a key with:
 
@@ -16,7 +16,7 @@ Authorization: Bearer <key>
 
 Instance administrators can see all namespaces. Other users and service principals can only read namespaces granted to them or explicitly made public. Personal API keys inherit their owner's access. Service keys may read HTTP and gRPC data; they cannot mutate HTTP data or administer the instance.
 
-In **Settings → Access → Namespace grants**, choose a user, service, or **Anonymous (public read access)**, then check Reader or Writer beside each known namespace and select **Save permissions**:
+In **Settings → Namespaces → By account**, choose a user, service, or **Anonymous (public read access)**, then check Reader or Writer beside each known namespace and select **Save permissions**. Alternatively, select **By namespace** to see and edit all accounts for a single namespace. Select **Manage permissions** beside a user or service account in **Settings → Accounts** to jump to its grants:
 
 | Role | Read notes, tags, search | Write notes |
 | --- | --- | --- |
@@ -25,9 +25,9 @@ In **Settings → Access → Namespace grants**, choose a user, service, or **An
 | Instance administrator | All namespaces | All namespaces |
 | Anonymous | Granted public namespaces only | Never |
 
-Namespaces exist independently of notes. Administrators can create empty namespaces in **Settings → Access → Namespace access** or with the CLI. Saving an administrator's first note or issuing an explicit CLI grant can also provision a namespace. Only administrators can create or delete namespaces when authentication is enabled; users and services must already have Writer permission to add notes. Deleting the last note does not remove the namespace or its grants. Deleting the namespace itself removes its grants and notes.
+Namespaces exist independently of notes. Administrators can create empty namespaces in **Settings → Namespaces** or with the CLI. Saving an administrator's first note or issuing an explicit CLI grant can also provision a namespace. Only administrators can create or delete namespaces when authentication is enabled; users and services must already have Writer permission to add notes. Deleting the last note does not remove the namespace or its grants. Deleting the namespace itself removes its grants and notes.
 
-Writer includes Reader. In the checkbox editor, clearing Writer downgrades to Reader; clearing Reader removes access. The CLI's individual Reader and Writer grants are additive, and legacy grants with no role remain Writer grants.
+Permission updates are atomic per account; when editing multiple accounts in the By namespace view, any failed rows remain unsaved for retry. Writer includes Reader. In the checkbox editor, clearing Writer downgrades to Reader; clearing Reader removes access. The CLI's individual Reader and Writer grants are additive, and legacy grants with no role remain Writer grants.
 
 Existing note collections from v2 appear automatically in the list of known namespaces. New explorer namespaces must be explicitly provisioned and granted Writer access. The trusted local gRPC authentication bypass retains dynamic creation behavior.
 

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Alert, Box, Button, Sheet, Stack, Typography } from '@mui/joy';
 import { invalidateCache, setPrivateReadMode } from '../components/cache.js';
-import { AccessPanel } from './AccessPanel.js';
+import { AccountsPanel } from './AccountsPanel.js';
 import { AuthenticationLostEvent, GetAdminSession, RequestJSON, ReadPermissionChangedEvent, SessionChangedEvent, SessionStorageKey, type AdminSession } from './api.js';
 import { JoyShell } from './JoyShell.js';
 
@@ -83,7 +83,7 @@ export function ReadGate({ children, showSignOut = false }: { children: React.Re
     return <JoyShell><Box sx={{ minHeight: '100vh', display: 'grid', placeItems: 'center', p: 2 }}>
       <Sheet variant="outlined" sx={{ width: '100%', maxWidth: 440, borderRadius: 'lg', p: 3 }}>
         <Typography level="h2"><i className="bi bi-compass" /> Cartographer</Typography>
-        {session ? <><AccessPanel session={session} onSessionChange={Accept} onNamespaceChange={() => {}} />{session.anonymousReadAvailable && <Button component="a" href="/" variant="plain" sx={{ mt: 1 }}>Browse public namespaces</Button>}</> :
+        {session ? <><AccountsPanel session={session} onSessionChange={Accept} />{session.anonymousReadAvailable && <Button component="a" href="/" variant="plain" sx={{ mt: 1 }}>Browse public namespaces</Button>}</> :
           error ? <Stack spacing={1} sx={{ mt: 2 }}><Alert color="danger">{error}</Alert><Button onClick={() => void Refresh()}>Retry</Button></Stack> :
             <Typography level="body-sm" sx={{ mt: 2 }}>Checking access…</Typography>}
       </Sheet>

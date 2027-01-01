@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Window } from 'happy-dom';
+import { JSDOM } from 'jsdom';
 import { setTimeout as delay } from 'node:timers/promises';
 
-test('administrator can publish and revoke an anonymous reader grant in Access settings', async () => {
-    const window = new Window({ url: 'http://cartographer.test/?namespace=default' });
+test('administrator can publish and revoke an anonymous reader grant in Namespaces settings', async () => {
+    const { window } = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://cartographer.test/?namespace=default', pretendToBeVisual: true });
+    window.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+    window.matchMedia = () => ({ matches:false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} });
     for (const key of ['window', 'document', 'navigator', 'location', 'history', 'localStorage',
         'HTMLElement', 'Element', 'Node', 'DocumentFragment', 'Event', 'MouseEvent', 'CustomEvent', 'ResizeObserver', 'MutationObserver',
         'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame']) {
@@ -13,6 +15,7 @@ test('administrator can publish and revoke an anonymous reader grant in Access s
     }
     document.body.innerHTML = '<div id="react-desktop-root"></div>';
     const admin = { readAuthRequired: true, admin: true, configured: true, bootstrap: false, user: {id:'root',name:'Root',username:'root',admin:true}, writerNamespaces:[],writerPatterns:[],readerNamespaces:[],readerPatterns:[],canCreateNamespace:true,canManageTemplates:true };
+    globalThis.confirm = () => true;
     const grants = [];
     let submitted = false;
     let revoked = false;
@@ -51,9 +54,11 @@ test('administrator can publish and revoke an anonymous reader grant in Access s
         await import('../js/react/desktop.js');
         await waitFor(()=>labelled('Open settings'),'desktop ready');
         labelled('Open settings').click();
+        await waitFor(()=>button('Namespaces'),'namespace tab');
+        [...document.querySelectorAll('[role="tab"]')].find(el=>el.textContent.trim()==='Namespaces').click();
+        await waitFor(()=>button('By account'),'namespace management');
+        button('By account').click();
         await waitFor(()=>labelled('Grant owner'),'grant form');
-        const details = [...document.querySelectorAll('summary')].find(s=>s.textContent.trim()==='Namespace grants')?.parentElement;
-        if(details) details.open=true;
         const owner=labelled('Grant owner');
         owner.value='anonymous:anonymous';
         owner.dispatchEvent(new window.Event('change',{bubbles:true}));
@@ -63,12 +68,16 @@ test('administrator can publish and revoke an anonymous reader grant in Access s
         labelled('Reader access to default').click();
         await waitFor(()=>!button('Save permissions').disabled,'checkbox enables save');
         button('Save permissions').click();
-        await waitFor(()=>submitted && labelled('Reader access to default').checked && button('Save permissions').disabled,'reader grant saved');
+        await waitFor(()=>submitted && labelled('Reader access to default').checked && button('Save permissions').disabled && !button('By namespace').disabled,'reader grant saved');
         labelled('Reader access to default').click();
         await waitFor(()=>!button('Save permissions').disabled,'revocation enables save');
         button('Save permissions').click();
-        await waitFor(()=>revoked,'role-specific grant revoked');
+        await waitFor(()=>revoked && !labelled('Reader access to default').checked && !button('By namespace').disabled,'role-specific grant revoked');
+        await waitFor(()=>button('Save permissions').disabled && !button('Discard changes') && document.body.textContent.includes('Namespace permissions saved.'),'revocation completed');
+        labelled('Close settings').click();
+        await waitFor(()=>!labelled('Grant owner'),'settings closed');
+        await delay(300);
     } finally {
-        await window.happyDOM.close();
+        window.close();
     }
 });
